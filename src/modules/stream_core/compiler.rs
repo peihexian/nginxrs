@@ -181,6 +181,7 @@ pub fn compile(
         crate::modules::stream_realip::register_variables(&mut state.variables);
         crate::modules::stream_limit_conn::register_variables(&mut state.variables);
         crate::modules::stream_ssl_preread::register_variables(&mut state.variables);
+        crate::modules::stream_ssl::register_variables(&mut state.variables);
     }
     let children = directive.block()?.to_vec();
     // Pass 1: `stream {}` statements become the parent of every server's merge.

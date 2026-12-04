@@ -206,16 +206,38 @@
 | `stream_geo` | `geo [$addr] $var { … }`（CIDR、`ranges`、`default`、`volatile`、`include`） |
 | `stream_split_clients` | `split_clients "$src" $var { pct% value; * value; }` |
 
+### `listen … ssl`（`stream_ssl`）
+
+`listen addr ssl` 会在任何阶段之前完成握手（`ngx_stream_ssl_init_connection`），
+`ssl_*` 指令与 `ngx_http_ssl_module` 共用同一套 rustls 构建路径
+（`SslStreamConf::to_tls_server_conf` → `build_server_config`）：
+
+| 行为 | 说明 |
+| --- | --- |
+| SNI 选服 | `server_name` 精确/通配/正则匹配，回落到地址的 `default_server`；`ssl_reject_handshake on` 以 `unrecognized_name` 结束握手 |
+| 证书 | `ssl_certificate`/`ssl_certificate_key`（可多对）、`ssl_password_file`、`ssl_dhparam`、`ssl_trusted_certificate`、`ssl_crl` |
+| 协议与套件 | `ssl_protocols`、`ssl_ciphers`、`ssl_ecdh_curve`、`ssl_prefer_server_ciphers` |
+| 客户端证书 | `ssl_verify_client`（`on`/`off`/`optional`/`optional_no_ca`）、`ssl_verify_depth`、`ssl_client_certificate` |
+| 会话 | `ssl_session_cache`、`ssl_session_timeout`、`ssl_session_tickets`、`ssl_session_ticket_key` |
+| ALPN | `ssl_alpn h2 http/1.1` |
+| 超时 | `ssl_handshake_timeout`（默认 60s） |
+
+变量：`$ssl_protocol`、`$ssl_cipher`、`$ssl_server_name`、`$ssl_alpn_protocol`、
+`$ssl_session_reused`、`$ssl_early_data`、`$ssl_client_verify`。协议名按 nginx 拼写
+（`TLSv1.2`/`TLSv1.3`），套件名按 OpenSSL 拼写（`ECDHE-RSA-AES128-GCM-SHA256`）。
+
 ### `stream` 的已知差异
 
-- `ssl` 监听器：`stream_ssl` 的全部指令都已解析并校验（`ssl_certificate`、`ssl_protocols`、
-  `ssl_verify_client`、`ssl_session_cache`、`ssl_alpn` 等 31 条），但 `listen … ssl` 的
-  TLS 握手尚未接线，配置会被接受而连接按明文处理——这一处是明确的未完成项。
-- `limit_conn` 的计数在进程内（`parking_lot::Mutex<BTreeMap>`）而非共享内存，
-  单进程语义与 nginx 一致；`zone` 的 `SIZE` 只做校验。
+- `ssl_early_data` 在 `ngx_stream_ssl_module` 里不存在，`$ssl_early_data` 恒为空。
+- `limit_conn` 的计数在进程内的共享表（`shared_zone()`，按 zone 名索引）而非 mmap 共享内存：
+  单进程语义与 nginx 一致，且 `nginxrs -s reload` 会复用同名 zone 的计数（与 nginx 的
+  `shm_zone` 按名查找一致）；`zone` 的 `SIZE` 用于 `used_bytes()` 校验，不做硬上限。
 - `map`/`geo` 的哈希分桶用精确表实现，`*_hash_max_size`/`*_hash_bucket_size` 只校验。
-- `access_log` 的 `buffer=`/`gzip=` 被接受但不生效（写入不缓冲、不压缩）；`if=` 生效。
+- `access_log` 的 `buffer=`（按字节数缓冲）、`flush=`（定时器每 200ms 检查一次）、
+  `gzip[=LEVEL]`（整文件一个 gzip 流，退出时 `finish`）均生效；`if=` 生效。
 - `log_format` 必须写在 `stream {}` 内部（与 nginx 相同），且要先于使用它的 `access_log`。
 - UDP：`listen … udp` 与 `proxy_pass` 的数据报中继已实现；`proxy_responses` 对 UDP 生效。
-- `nginxrs -s reload` 目前只重建 HTTP 侧（引擎与上游服务）；`stream {}` 的监听器与
-  `StreamConfig` 在进程启动时构建一次，重载后仍按旧配置服务，需要重启进程。这是明确的未完成项。
+- `nginxrs -s reload` 会重建 `stream {}`：`StreamService` 按 `(地址, 协议)` 差量增删监听器，
+  地址未变的 socket 保持不动，新连接立即使用新配置（`ArcSwap` 每连接取一次快照）。
+  重载中新增/删除整个 `stream {}` 段仍需要重启进程（会记录警告）。
+- 监听器跑在独立的 tokio runtime 线程上（Pingora 占用主线程事件循环）。

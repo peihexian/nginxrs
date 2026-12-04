@@ -33,9 +33,52 @@ pub struct DownstreamTls {
     pub server_index: usize,
     /// Bytes returned by `peek` that the next read must replay.
     peeked: Vec<u8>,
+    /// Socket addresses recorded when the connection was accepted.
+    ///
+    /// The stream module wraps a bare `TcpStream`, whose `protocols::Stream` carries no
+    /// socket digest, so `getpeername`/`getsockname` are captured up front instead of being
+    /// read back from the digest (the HTTP path still has a digest and ignores this).
+    addresses: Option<(Option<std::net::SocketAddr>, Option<std::net::SocketAddr>)>,
 }
 
 impl DownstreamTls {
+    /// Wrap an already-negotiated TLS stream.
+    ///
+    /// The HTTP path builds this in [`accept`]; the stream module performs its own handshake
+    /// (`ngx_stream_ssl_handshake`) because the SNI name selects a stream `server {}` rather
+    /// than an http one, and hands the result back through this constructor.
+    pub fn from_parts(
+        inner: TlsStream<pingora_core::protocols::Stream>,
+        facts: &crate::core::stream::session::TlsFacts,
+        server_index: usize,
+        addresses: (Option<std::net::SocketAddr>, Option<std::net::SocketAddr>),
+    ) -> Self {
+        // The HTTP facts type carries more fields than the stream one; the shared subset is
+        // what `$ssl_*` reads, and the stream module never sets the client-certificate
+        // extras it leaves empty.
+        let session = SslSession {
+            protocol: facts.protocol.clone(),
+            cipher: facts.cipher.clone(),
+            session_id: None,
+            session_reused: facts.session_reused,
+            server_name: facts.server_name.clone(),
+            alpn_protocol: facts.alpn.clone(),
+            early_data: false,
+            client_presented: facts.client_presented,
+            // A completed stream handshake means the configured verifier accepted.
+            client_verify_ok: facts.client_presented,
+            client_unverified: false,
+            client_chain: facts.client_chain.clone(),
+        };
+        Self {
+            inner,
+            facts: Arc::new(session),
+            server_index,
+            peeked: Vec::new(),
+            addresses: Some(addresses),
+        }
+    }
+
     /// The underlying TCP/UDS stream, for socket digests.
     pub fn inner(&self) -> &pingora_core::protocols::Stream {
         self.inner.get_ref().0
@@ -43,12 +86,18 @@ impl DownstreamTls {
 
     /// `getpeername()` of the socket the TLS session runs on.
     pub fn peer_socket_addr(&self) -> Option<std::net::SocketAddr> {
+        if let Some((peer, _)) = self.addresses {
+            return peer;
+        }
         let digest = self.inner.get_ref().0.get_socket_digest()?;
         digest.peer_addr().and_then(|address| address.as_inet()).copied()
     }
 
     /// `getsockname()` of the socket the TLS session runs on.
     pub fn local_socket_addr(&self) -> Option<std::net::SocketAddr> {
+        if let Some((_, local)) = self.addresses {
+            return local;
+        }
         let digest = self.inner.get_ref().0.get_socket_digest()?;
         digest.local_addr().and_then(|address| address.as_inet()).copied()
     }
@@ -252,6 +301,8 @@ pub async fn accept(
         facts,
         server_index: index,
         peeked: Vec::new(),
+        // The HTTP path keeps using the socket digest.
+        addresses: None,
     })
 }
 

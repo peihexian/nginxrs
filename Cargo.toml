@@ -169,6 +169,14 @@ path = "tests/config/production_shape.rs"
 name = "stream_core"
 path = "tests/stream/core.rs"
 
+[[test]]
+name = "stream_tls"
+path = "tests/stream/tls.rs"
+
+[[test]]
+name = "stream_reload"
+path = "tests/stream/reload.rs"
+
 [dev-dependencies]
 tempfile = "3.23"
 

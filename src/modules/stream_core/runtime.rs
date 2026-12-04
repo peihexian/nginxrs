@@ -107,7 +107,7 @@ pub struct RuntimeServer {
 /// Assemble the runtime from a compiled `stream {}` section (`ngx_stream_init_module`).
 pub fn build_runtime(
     config: &crate::modules::stream_core::compiler::StreamConfig,
-) -> std::io::Result<Arc<StreamRuntime>> {
+) -> anyhow::Result<Arc<StreamRuntime>> {
     Ok(Arc::new(StreamRuntime {
         servers: config
             .servers
@@ -120,7 +120,8 @@ pub fn build_runtime(
         engine: Arc::new(config.engine.clone()),
         variables: Arc::new(config.variables.clone()),
         upstreams: config.upstreams.clone(),
-        tls: None,
+        // `ngx_stream_ssl_init`: build the handshake state once the whole block is known.
+        tls: crate::modules::stream_ssl::build(config)?.map(Arc::new),
         listeners: config
             .listeners
             .iter()
@@ -249,6 +250,46 @@ impl Transport {
 }
 
 /// Serve one bound stream listener until the server shuts down.
+/// Serve one listener, reading the configuration through a swap cell on every connection.
+///
+/// Nginx keeps its listening sockets across `nginx -s reload` and picks up the new
+/// `srv_conf` for the next connection; `runtime` is that indirection. The listener entry is
+/// swapped the same way, so a reload can change `proxy_protocol`, `ssl` or the default server
+/// of an address without rebinding the socket.
+pub async fn serve_tcp_swappable(
+    listener: TcpListener,
+    runtime: Arc<arc_swap::ArcSwap<StreamRuntime>>,
+    stream_listener: Arc<arc_swap::ArcSwap<StreamListener>>,
+    mut shutdown: oneshot::Receiver<()>,
+) {
+    let mut counter: u64 = 0;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let (socket, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        log::error!(
+                            "accept() on {} failed: {error}",
+                            stream_listener.load().listen
+                        );
+                        continue;
+                    }
+                };
+                counter += 1;
+                // One snapshot per connection: the session uses a consistent configuration.
+                let runtime = runtime.load_full();
+                let stream_listener = stream_listener.load_full();
+                tokio::spawn(async move {
+                    run_accepted(socket, runtime, stream_listener, counter).await;
+                });
+            }
+        }
+    }
+}
+
 pub async fn serve_tcp(
     listener: TcpListener,
     runtime: Arc<StreamRuntime>,
@@ -300,13 +341,19 @@ async fn run_accepted(
             );
             return;
         };
-        match tls.accept(transport, &address_conf).await {
-            Ok((secure, facts)) => {
-                transport = Transport::Tls(Box::new(secure));
+        // `ngx_stream_ssl_init_connection`: the handshake runs before any phase, and the SNI
+        // name it discovers may re-select the server (`ngx_stream_ssl_servername`).
+        match tls
+            .accept(transport, &listener.listen, address_conf.default_server)
+            .await
+        {
+            Ok((secure, mut facts)) => {
+                facts.server_index = facts.server_index.max(address_conf.default_server);
+                transport = secure;
                 tls_facts = Some(facts);
             }
-            Err(error) => {
-                log::info!("stream TLS handshake failed: {error}");
+            Err(outcome) => {
+                log::info!("stream TLS handshake failed: {outcome:?}");
                 return;
             }
         }

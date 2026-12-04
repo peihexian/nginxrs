@@ -277,16 +277,10 @@ provider!(TimeLocal, |_session| {
     )))
 });
 
-// `$protocol`: `TCP` or `UDP`.
+// `$protocol`: `TCP` or `UDP`, the socket type (`ngx_stream_variable_protocol`).
 provider!(ProtocolVar, |session| {
     Some(Value::found(match session.protocol {
-        ListenerProtocol::Tcp => {
-            if session.context.tls.is_some() {
-                "TCP"
-            } else {
-                "TCP"
-            }
-        }
+        ListenerProtocol::Tcp => "TCP",
         ListenerProtocol::Udp => "UDP",
     }))
 });

@@ -20,6 +20,7 @@ pub mod conf;
 pub mod phases;
 pub mod routing;
 pub mod runtime;
+pub mod service;
 pub mod variables;
 
 use crate::core::stream::session::ListenerProtocol;

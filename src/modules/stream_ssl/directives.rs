@@ -12,7 +12,9 @@ use crate::core::stream::ComplexValue;
 use crate::core::syntax::Directive;
 use crate::core::value::{parse_on_off, parse_time, parse_usize};
 use crate::core::{Context, DirectiveSpec};
-use crate::modules::ssl::conf::{Protocols, SessionCacheKind, VerifyClient};
+use crate::modules::ssl::conf::{
+    CertificatePair, Protocols, SessionCache, SessionCacheKind, TlsServerConf, VerifyClient,
+};
 use crate::modules::stream_core::StreamState;
 use anyhow::Result;
 use std::path::PathBuf;
@@ -167,6 +169,84 @@ impl SslStreamConf {
         }
         if self.passwords.is_empty() {
             self.passwords = parent.passwords.clone();
+        }
+    }
+
+    /// Translate this stream configuration into the shared HTTP TLS representation.
+    ///
+    /// `ngx_stream_ssl_module` and `ngx_http_ssl_module` both fill an `ngx_ssl_t`, so once the
+    /// two directive tables have written their own structures, the handshake path is common:
+    /// [`crate::modules::ssl::config::build_server_config`] turns a
+    /// [`TlsServerConf`](crate::modules::ssl::conf::TlsServerConf) into the rustls
+    /// `ServerConfig` the acceptor uses. Every field is mapped here, which is what makes
+    /// `ssl_certificate`, `ssl_protocols`, `ssl_verify_client`, the session cache and the
+    /// ticket keys behave identically on both sides.
+    ///
+    /// `ssl_certificate`/`ssl_certificate_key` are complex values in the stream module (they
+    /// may contain variables), so `resolved_certificates` supplies the already-evaluated
+    /// paths; the runtime builds this once the whole `stream {}` block is known.
+    pub fn to_tls_server_conf(&self, resolved_certificates: &[CertificatePair]) -> TlsServerConf {
+        let mut conf = TlsServerConf {
+            enabled: true,
+            certificates: resolved_certificates.to_vec(),
+            certificate_keys: self
+                .certificate_keys
+                .iter()
+                .map(|key| PathBuf::from(key.source()))
+                .collect(),
+            passwords: self.passwords.clone(),
+            dhparam: self.dhparam.clone(),
+            protocols: Some(self.protocols),
+            // `ssl_ciphers` is a plain string in the stream module (no variables).
+            ciphers: (!self.ciphers.is_empty()).then(|| self.ciphers.clone()),
+            // The stream module has no `ssl_buffer_size`; the handshake uses the default.
+            buffer_size: None,
+            verify_client: Some(self.verify),
+            verify_depth: Some(self.verify_depth as u32),
+            client_certificate: self.client_certificate.clone(),
+            trusted_certificate: self.trusted_certificate.clone(),
+            crl: self.crl.clone(),
+            prefer_server_ciphers: Some(self.prefer_server_ciphers),
+            session_cache: Some(self.session_cache()),
+            session_tickets: Some(self.session_tickets),
+            session_ticket_keys: self.session_ticket_keys.clone(),
+            session_timeout: Some(self.session_timeout),
+            // `ssl_ecdh_curve` takes a list in the stream module; rustls wants the joined form.
+            ecdh_curve: (!self.ecdh_curve.is_empty()).then(|| self.ecdh_curve.join(":")),
+            // `ssl_early_data` does not exist in `ngx_stream_ssl_module`.
+            early_data: None,
+            reject_handshake: Some(self.reject_handshake),
+            ocsp: crate::modules::ssl::conf::OcspConf {
+                stapling: self.stapling,
+                stapling_file: self.stapling_file.clone(),
+                stapling_responder: self.stapling_responder.clone(),
+                stapling_verify: self.stapling_verify,
+            },
+        };
+        // `ssl_reject_handshake on` allows a server without certificates.
+        if conf.certificates.is_empty() {
+            conf.certificate_keys.clear();
+        }
+        conf
+    }
+
+    /// `ssl_session_cache`: `ngx_stream_ssl_module` only has `off`, `none` and `builtin`.
+    pub fn session_cache(&self) -> SessionCache {
+        if self.builtin_session_cache == 0 {
+            return SessionCache {
+                kind: SessionCacheKind::Off,
+                zone_name: String::new(),
+                zone_size: 0,
+            };
+        }
+        SessionCache {
+            kind: SessionCacheKind::Builtin,
+            zone_name: self
+                .shm_zone
+                .as_ref()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default(),
+            zone_size: self.shm_zone.as_ref().map(|(_, size)| *size).unwrap_or(0),
         }
     }
 

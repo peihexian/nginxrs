@@ -233,6 +233,7 @@ accept ─► Bridge::process_new
 | --- | --- |
 | `ngx_stream_core_module` | `modules/stream_core/`（`compiler.rs` 编译、`conf.rs` srv_conf、`routing.rs` server_name、`runtime.rs` 监听与会话、`phases.rs` 阶段引擎、`variables.rs` 核心变量） |
 | `ngx_stream_handler.c` | `modules/stream_core/runtime.rs`（`drive`、`read_proxy_protocol`、`preread_loop`） |
+| `ngx_stream_init_listening` / reload | `modules/stream_core/service.rs`（`StreamService`：绑定、差量重载、日志定时 flush） |
 | `ngx_stream_proxy_module` | `modules/stream_proxy/`（`mod.rs` 字节泵、`conf.rs` 全部 `proxy_*`/`ssl_*` 指令） |
 | `ngx_stream_upstream_module` | `modules/stream_upstream/`（`UpstreamGroup`、`PeerHealth` 计数、平滑加权轮询） |
 | `ngx_stream_return_module` | `modules/stream_return/` |
@@ -246,7 +247,7 @@ accept ─► Bridge::process_new
 | `ngx_stream_map_module` | `modules/stream_map/` |
 | `ngx_stream_geo_module` | `modules/stream_geo/`（基数树 + `ranges` 表） |
 | `ngx_stream_split_clients_module` | `modules/stream_split_clients/` |
-| `ngx_stream_ssl_module` | `modules/stream_ssl/`（指令齐全；握手未接线） |
+| `ngx_stream_ssl_module` | `modules/stream_ssl/`（`mod.rs` 握手与 SNI 选服、`directives.rs` 指令表与 `to_tls_server_conf` 转换） |
 | `ngx_stream_variables.c` / `ngx_stream_script.c` | `modules/stream_core/variables.rs`、`core/stream/script.rs` |
 | `ngx_proxy_protocol.c` | `core/proxy_protocol.rs`（v1/v2 读写） |
 | `ngx_crc32.c` | `core/crc32.rs` |
@@ -257,6 +258,18 @@ runtime，绑定 TCP/UDP 监听并 `serve_tcp`/`serve_udp`。每条连接走
 `run_accepted → run_session → drive`，`drive` 按阶段顺序执行处理器，`log_session` 在
 会话结束后跑 LOG 阶段。会话级变量槽与 nginx 一样是"未求值"状态（`Value::unset()`），
 第一次读取才调用 provider，`set`/`map` 写入的槽位因此不会互相覆盖。
+
+TLS 复用：`stream_ssl` 把 `SslStreamConf` 转成 HTTP 侧同一个 `TlsServerConf`
+（`to_tls_server_conf`），因此证书加载（`load_resolver`）、rustls 构建
+（`build_server_config`）、会话缓存与客户端证书校验都是同一份代码。区别只在选服：
+HTTP 用 `ngx_http_ssl_servername`，stream 用 `StreamTls::select`（`server_name` + 地址的
+`default_server`）。握手完成后 `DownstreamTls::from_parts` 把 TLS 流包成
+`Transport::Tls`，并记录 socket 地址快照（裸 `TcpStream` 的 `protocols::Stream` 没有
+socket digest，`$remote_addr` 依赖这份快照）。
+
+重载：`StreamService` 持有 `Arc<ArcSwap<StreamRuntime>>` 和一张 `(地址, 协议) → 监听器`
+表。`reload()` 先换 runtime，再按差量增删 socket；每个 accept 取一次快照，所以新连接
+立刻用新配置，老连接按启动时的配置跑完（与 nginx 的 worker 语义一致）。
 
 一个容易踩的细节：注册表按指令名解析，而 `server`、`return` 同时属于 HTTP 与 stream。
 `Registry::resolve` 会优先返回"声明了当前上下文"的那个模块，等价于 nginx 按上下文过滤

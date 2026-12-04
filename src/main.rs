@@ -7,7 +7,6 @@ use nginxrs::core::reload::{self, Reloader};
 use nginxrs::modules::balancer::Upstream;
 use nginxrs::modules::log::{AccessLogConfig, AccessLogWriter, LogTarget};
 use nginxrs::modules::stub_status::ServerStats;
-use nginxrs::core::stream::ListenerProtocol;
 use nginxrs::modules::{ssl, upstream};
 use pingora_core::server::Server;
 use pingora_core::server::configuration::ServerConf;
@@ -177,6 +176,11 @@ fn main() -> Result<()> {
     let reload_config = config_path.clone();
     let reload_stats = stats.clone();
     let stop_pid_file = pid_file.clone();
+    // The stream service is created after the reloader (it needs the shutdown flag), so the
+    // closure reaches it through this slot; `None` means the configuration has no `stream {}`.
+    let reload_stream: Arc<std::sync::Mutex<Option<Arc<std::sync::Mutex<nginxrs::modules::stream_core::service::StreamService>>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let reload_stream_swap = Arc::clone(&reload_stream);
     let reloader = Arc::new(Reloader {
         config_path: config_path.clone(),
         swap: Arc::new(move || {
@@ -186,6 +190,32 @@ fn main() -> Result<()> {
                 .context("rejected reloaded configuration")?;
             let servers = engine.servers.len();
             reload_target.store(Arc::new(engine));
+            // `ngx_stream_init_module` again: rebuild the stream runtime and adjust the
+            // listening sockets, keeping the ones whose address did not change.
+            if let Some(stream) = &config.stream {
+                let slot = reload_stream_swap
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("stream service lock poisoned"))?
+                    .clone();
+                match slot {
+                    Some(service) => service
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("stream service lock poisoned"))?
+                        .reload(stream)
+                        .context("rejected reloaded stream configuration")?,
+                    None => log::warn!(
+                        "the reloaded configuration adds a stream section; restart to serve it"
+                    ),
+                }
+            } else if reload_stream_swap
+                .lock()
+                .map(|slot| slot.is_some())
+                .unwrap_or(false)
+            {
+                log::warn!(
+                    "the reloaded configuration removes the stream section; restart to apply it"
+                );
+            }
             log::info!("configuration reloaded from {}", reload_config.display());
             let _ = servers;
             Ok(())
@@ -194,6 +224,9 @@ fn main() -> Result<()> {
         stop: Arc::new(move || {
             log::info!("stop requested; shutting down");
             reload::remove_descriptors(&stop_pid_file);
+            // `ngx_stream_log_close`: `process::exit` skips destructors, so the access logs
+            // are closed here to flush their buffers and finish the gzip streams.
+            nginxrs::modules::stream_log::close_all();
             std::process::exit(0);
         }),
     });
@@ -274,116 +307,26 @@ fn main() -> Result<()> {
         pid_file.display()
     );
     // `stream {}` listeners: an independent set of TCP/UDP services next to the HTTP ones.
-    // Pingora owns the main thread's event loop, so the stream services run on a dedicated
-    // multi-thread runtime of their own.
-    if let Some(stream) = &config.stream {
-        let runtime = nginxrs::modules::stream_core::runtime::build_runtime(stream)?;
-        let listeners = runtime.listener_entries().to_vec();
-        let shutdown = Arc::clone(&shutdown);
-        std::thread::Builder::new()
-            .name("nginxrs-stream".to_string())
-            .spawn(move || {
-                let io = match tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .thread_name("nginxrs-stream-io")
-                    .build()
-                {
-                    Ok(io) => io,
-                    Err(error) => {
-                        log::error!("cannot start the stream runtime: {error}");
-                        return;
-                    }
-                };
-                io.block_on(async move {
-                    let mut stops = Vec::new();
-                    for listener in &listeners {
-                        let (stop, stop_rx) = tokio::sync::oneshot::channel();
-                        let task_runtime = std::sync::Arc::clone(&runtime);
-                        let task_listener = std::sync::Arc::clone(listener);
-                        match listener.protocol {
-                            ListenerProtocol::Udp => match bind_udp(listener.address) {
-                                Ok(bound) => match tokio::net::UdpSocket::from_std(bound) {
-                                    Ok(socket) => {
-                                        tokio::spawn(
-                                            nginxrs::modules::stream_core::runtime::serve_udp(
-                                                socket,
-                                                task_runtime,
-                                                task_listener,
-                                                stop_rx,
-                                            ),
-                                        );
-                                        log::info!(
-                                            "nginxrs stream listening on udp {}",
-                                            listener.listen
-                                        );
-                                        stops.push(stop);
-                                    }
-                                    Err(error) => log::error!(
-                                        "cannot start udp listener {}: {error}",
-                                        listener.listen
-                                    ),
-                                },
-                                Err(error) => log::error!(
-                                    "cannot bind udp listener {}: {error}",
-                                    listener.listen
-                                ),
-                            },
-                            ListenerProtocol::Tcp => match bind_tcp(listener.address) {
-                                Ok(bound) => match tokio::net::TcpListener::from_std(bound) {
-                                    Ok(socket) => {
-                                        tokio::spawn(
-                                            nginxrs::modules::stream_core::runtime::serve_tcp(
-                                                socket,
-                                                task_runtime,
-                                                task_listener,
-                                                stop_rx,
-                                            ),
-                                        );
-                                        log::info!("nginxrs stream listening on {}", listener.listen);
-                                        stops.push(stop);
-                                    }
-                                    Err(error) => log::error!(
-                                        "cannot start listener {}: {error}",
-                                        listener.listen
-                                    ),
-                                },
-                                Err(error) => log::error!(
-                                    "cannot bind listener {}: {error}",
-                                    listener.listen
-                                ),
-                            },
-                        }
-                    }
-                    // Stop the listeners when the process starts shutting down.
-                    loop {
-                        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                    for stop in stops {
-                        let _ = stop.send(());
-                    }
-                });
-            })?;
-    }
+    // Pingora owns the main thread's event loop, so `StreamService` runs them on a
+    // dedicated multi-thread runtime and swaps the configuration on reload.
+    let _stream_service = match &config.stream {
+        Some(stream) => {
+            let mut service = nginxrs::modules::stream_core::service::StreamService::start(
+                stream,
+                Arc::clone(&shutdown),
+            )?;
+            service.bind_all().context("cannot bind the stream listeners")?;
+            let handle = Arc::new(std::sync::Mutex::new(service));
+            // Publish the handle so the reload closure can rebuild the stream runtime.
+            if let Ok(mut slot) = reload_stream.lock() {
+                *slot = Some(Arc::clone(&handle));
+            }
+            Some(handle)
+        }
+        None => None,
+    };
     server.run_forever();
 }
-/// Bind one stream TCP listener (`ngx_stream_init_listening`).
-fn bind_tcp(address: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    let listener = std::net::TcpListener::bind(address)?;
-    // `ngx_nonblocking()`: tokio requires the socket in non-blocking mode.
-    listener.set_nonblocking(true)?;
-    Ok(listener)
-}
-
-/// Bind one stream UDP listener (`listen … udp`).
-fn bind_udp(address: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
-    let socket = std::net::UdpSocket::bind(address)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket)
-}
-
 /// Build a runtime engine plus its upstream background services from a compiled config.
 fn build_engine(
     config: &Config,

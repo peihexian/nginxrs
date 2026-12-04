@@ -60,6 +60,33 @@ pub struct ConnZone {
     tree: Mutex<BTreeMap<Vec<u8>, usize>>,
 }
 
+/// The process-wide zone registry (`ngx_stream_limit_conn_main_conf_t.zones`).
+///
+/// Nginx puts the counter tree in a shared memory zone, so every worker sees the same counts
+/// and a `nginx -s reload` keeps them: the zone belongs to the cycle, not to the
+/// configuration. This registry is that shared segment — a process-wide table keyed by zone
+/// name, so a reload that declares the same `limit_conn_zone` name reuses the live counters
+/// instead of starting from zero.
+fn zones() -> &'static Mutex<BTreeMap<String, Arc<ConnZone>>> {
+    static ZONES: std::sync::OnceLock<Mutex<BTreeMap<String, Arc<ConnZone>>>> =
+        std::sync::OnceLock::new();
+    ZONES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// `ngx_stream_limit_conn_zone`: get or create the shared zone `name`.
+pub fn shared_zone(name: &str, size: usize) -> Arc<ConnZone> {
+    let mut zones = zones().lock();
+    match zones.get(name) {
+        // A reload with the same name keeps the counters (`shm_zone` is looked up by name).
+        Some(zone) => Arc::clone(zone),
+        None => {
+            let zone = Arc::new(ConnZone::new(name, size));
+            zones.insert(name.to_string(), Arc::clone(&zone));
+            zone
+        }
+    }
+}
+
 impl ConnZone {
     pub fn new(name: &str, size: usize) -> Self {
         Self {
@@ -73,6 +100,22 @@ impl ConnZone {
     pub fn lookup(&self, key: &[u8]) -> usize {
         let tree = self.tree.lock();
         tree.get(key).copied().unwrap_or(0)
+    }
+
+    /// Number of tracked keys, for the zone's "used" statistic.
+    pub fn keys(&self) -> usize {
+        self.tree.lock().len()
+    }
+
+    /// `ngx_stream_limit_conn_init_zone`: how many bytes the tree occupies.
+    ///
+    /// `shm_size` bounds the tree in nginx; here it is reported so the `zone=SIZE` declaration
+    /// can be checked against the real usage.
+    pub fn used_bytes(&self) -> usize {
+        let tree = self.tree.lock();
+        tree.keys()
+            .map(|key| key.len() + std::mem::size_of::<usize>() + 32)
+            .sum()
     }
 
     /// Acquire one connection for `key`; returns `Err(current)` when the limit is reached.
@@ -195,9 +238,11 @@ fn handler_zone(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
     }
     // `ngx_stream_limit_conn_zone` compiles the key and records it in the zone.
     state.compile_value(&key)?;
+    // `ngx_stream_limit_conn_zone`: the shared zone is looked up by name, so a reload reuses
+    // the live counters instead of starting from zero.
     state
         .limit_conn_zones
-        .insert(name.to_string(), Arc::new(ConnZone::new(name, size as usize)));
+        .insert(name.to_string(), shared_zone(name, size as usize));
     // Remember the source so `limit_conn` can evaluate the same value per session.
     state
         .limit_conn_key_sources
@@ -428,6 +473,29 @@ mod tests {
         let zone = ConnZone::new("addr", 1024);
         zone.release(b"missing");
         assert_eq!(zone.lookup(b"missing"), 0);
+    }
+
+    #[test]
+    fn a_shared_zone_keeps_its_counters_across_reloads() {
+        // `shared_zone` is keyed by name, so recompiling the same `limit_conn_zone` (a
+        // reload) must hand back the same live tree, like nginx's shared memory zone.
+        let zone = shared_zone("reload-zone", 1024);
+        assert!(zone.acquire(b"peer", 5).is_ok());
+        let again = shared_zone("reload-zone", 1024);
+        assert_eq!(again.lookup(b"peer"), 1);
+        assert!(Arc::ptr_eq(&zone, &again));
+        again.release(b"peer");
+        assert_eq!(zone.lookup(b"peer"), 0);
+    }
+
+    #[test]
+    fn distinct_names_get_distinct_zones() {
+        let first = shared_zone("zone-a", 1024);
+        let second = shared_zone("zone-b", 1024);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(first.acquire(b"k", 1).is_ok());
+        assert_eq!(second.lookup(b"k"), 0);
+        first.release(b"k");
     }
 }
 

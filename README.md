@@ -61,7 +61,10 @@ src/
   `proxy_buffer_size`/`proxy_next_upstream`/`proxy_half_close`/`proxy_upload_rate`/`proxy_protocol on|v2`）、
   `return`、`pass`；上游 `upstream` + 平滑加权轮询/`least_conn`/`random`/`hash`/`least_time`；阶段模块
   `realip`、`allow`/`deny`、`limit_conn`、`set`、`access_log`/`log_format`、`ssl_preread`（SNI/ALPN 路由）、
-  `map`、`geo`、`split_clients`；完整核心变量与 `$upstream_*`。`nginxrs -t` 同时校验 `http` 与 `stream`。- **可观测性**：`stub_status`（Nginx 原格式）与 `prometheus_metrics`（`nginxrs_*` 指标）。
+  `map`、`geo`、`split_clients`；完整核心变量与 `$upstream_*`。`listen … ssl` 支持完整握手
+  （SNI 选服、多证书、客户端证书校验、会话缓存/票据、`ssl_alpn`、`ssl_reject_handshake`）与
+  `$ssl_*` 变量；`nginxrs -s reload` 会重建 stream 运行时并按地址差量增删监听器；
+  `access_log` 的 `buffer=`/`flush=`/`gzip=` 生效。`nginxrs -t` 同时校验 `http` 与 `stream`。- **可观测性**：`stub_status`（Nginx 原格式）与 `prometheus_metrics`（`nginxrs_*` 指标）。
 - **配置重载**：`nginxrs -s reload` 原子替换路由表，校验失败则保留旧配置；Unix 支持 `SIGHUP`。
 - **下游 TLS**：`listen ... ssl` + 完整 `ngx_http_ssl_module`（多证书 SNI、client 证书验证、
   会话缓存/票据、密码套件、`$ssl_*` 变量）；TLS 在 HTTP 解析前完成，与 Nginx 的握手回调一致。
