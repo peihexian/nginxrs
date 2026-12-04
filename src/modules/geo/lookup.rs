@@ -186,7 +186,7 @@ fn insert_into(
         }
         return Err(RangeError::Overlap {
             existing: (
-                ((u32::from(low) | u32::from(previous.start))),
+                u32::from(low) | u32::from(previous.start),
                 u32::from(previous.end),
             ),
         });
@@ -202,6 +202,22 @@ fn insert_into(
     );
     Ok(())
 }
+
+/// `NGX_BUSY`: the prefix is already present in the tree.
+///
+/// `ngx_radix32tree_insert` returns `NGX_BUSY` when the exact prefix exists, which
+/// `ngx_http_geo_cidr` reports as a duplicate network. A dedicated type keeps that outcome
+/// distinguishable from the other failures in this module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixExists;
+
+impl std::fmt::Display for PrefixExists {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("NGX_BUSY: the prefix is already present")
+    }
+}
+
+impl std::error::Error for PrefixExists {}
 
 /// `ngx_radix_tree_t` for one address family, storing values at prefixes.
 ///
@@ -231,17 +247,17 @@ impl RadixTree {
         }
     }
 
-    /// `ngx_radix32tree_insert`: `Err(())` means `NGX_BUSY` (the prefix already exists).
-    pub fn insert_v4(&mut self, network: u32, prefix: u8, value: usize) -> Result<(), ()> {
+    /// `ngx_radix32tree_insert`: `Err(PrefixExists)` is `NGX_BUSY`.
+    pub fn insert_v4(&mut self, network: u32, prefix: u8, value: usize) -> Result<(), PrefixExists> {
         self.insert_bits(&bits32(network), prefix, value)
     }
 
     /// `ngx_radix128tree_insert`.
-    pub fn insert_v6(&mut self, network: u128, prefix: u8, value: usize) -> Result<(), ()> {
+    pub fn insert_v6(&mut self, network: u128, prefix: u8, value: usize) -> Result<(), PrefixExists> {
         self.insert_bits(&bits128(network), prefix, value)
     }
 
-    fn insert_bits(&mut self, bits: &[u8], prefix: u8, value: usize) -> Result<(), ()> {
+    fn insert_bits(&mut self, bits: &[u8], prefix: u8, value: usize) -> Result<(), PrefixExists> {
         let root = self.root.get_or_insert_with(|| Box::new(RadixNode::default()));
         insert_node(root, bits, prefix, value)
     }
@@ -288,7 +304,7 @@ impl RadixTree {
     }
 
     /// Insert a parsed network, translating the address family.
-    pub fn insert_cidr(&mut self, cidr: Cidr, value: usize) -> Result<(), ()> {
+    pub fn insert_cidr(&mut self, cidr: Cidr, value: usize) -> Result<(), PrefixExists> {
         match cidr.network {
             IpAddr::V4(address) => self.insert_v4(u32::from(address), cidr.prefix, value),
             IpAddr::V6(address) => self.insert_v6(u128::from(address), cidr.prefix, value),
@@ -322,14 +338,19 @@ fn bits128(value: u128) -> Vec<u8> {
         .collect()
 }
 
-fn insert_node(node: &mut RadixNode, bits: &[u8], prefix: u8, value: usize) -> Result<(), ()> {
+fn insert_node(
+    node: &mut RadixNode,
+    bits: &[u8],
+    prefix: u8,
+    value: usize,
+) -> Result<(), PrefixExists> {
     let mut current = node;
     for bit in &bits[..usize::from(prefix)] {
         let index = usize::from(*bit);
         current = current.children[index].get_or_insert_with(|| Box::new(RadixNode::default()));
     }
     if current.value.is_some() {
-        return Err(());
+        return Err(PrefixExists);
     }
     current.value = Some(value);
     Ok(())
@@ -374,7 +395,7 @@ mod tests {
         let mut tree = tree();
         let net = u32::from(std::net::Ipv4Addr::new(192, 0, 2, 0));
         tree.insert_v4(net, 24, 7).unwrap();
-        assert_eq!(tree.insert_v4(net, 24, 8), Err(()), "NGX_BUSY");
+        assert_eq!(tree.insert_v4(net, 24, 8), Err(PrefixExists), "NGX_BUSY");
         assert_eq!(tree.find_v4(net + 1), Some(7));
         assert!(tree.delete_v4(net, 24));
         assert_eq!(tree.find_v4(net + 1), Some(0), "falls back to the default");

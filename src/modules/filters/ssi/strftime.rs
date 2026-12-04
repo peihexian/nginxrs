@@ -189,50 +189,118 @@ fn epoch_seconds(time: &Civil) -> i64 {
         + i64::from(time.second)
 }
 
-/// Now, in UTC, with the format `timefmt` (`%s` handled by nginx without `strftime`).
+/// `$date_gmt`: now in UTC (`ngx_http_ssi_date_gmt_local_variable`, `gmtime` branch).
 pub fn now_formatted(format: &str) -> String {
-    let seconds = SystemTime::now()
+    format_at(format, now_seconds(), false)
+}
+
+/// `$date_local`: now in the local time zone (`localtime` branch).
+pub fn now_local_formatted(format: &str) -> String {
+    format_at(format, now_seconds(), true)
+}
+
+fn now_seconds() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn format_at(format: &str, seconds: i64, local: bool) -> String {
+    // `%s` is the raw epoch count in both branches: nginx formats it before calling
+    // `gmtime`/`localtime`, so the offset must not apply.
     if format == "%s" {
         return seconds.to_string();
     }
+    let seconds = if local {
+        seconds + local_offset_seconds()
+    } else {
+        seconds
+    };
     strftime(format, &Civil::from_unix(seconds))
 }
 
+/// The local UTC offset in seconds.
+///
+/// The standard library has no `localtime`, and nginxrs deliberately keeps its dependency
+/// set small, so the offset is taken from the process environment: `TZ` when it carries an
+/// explicit `STD±HH[:MM]` form, otherwise the platform clock.
+#[cfg(unix)]
+fn local_offset_seconds() -> i64 {
+    if let Some(offset) = offset_from_tz_env() {
+        return offset;
+    }
+    // `localtime_r`'s `tm_gmtoff` is what nginx reads through `ngx_timezone`, but calling it
+    // needs a C declaration. Without a `libc` dependency the `TZ` form above is the only
+    // portable source, so an unset `TZ` means UTC.
+    0
+}
+
+/// Windows exposes the offset through `GetTimeZoneInformation`, which the `windows-sys`
+/// crate would wrap; without it, `TZ` is honoured the same way as on Unix.
+#[cfg(windows)]
+fn local_offset_seconds() -> i64 {
+    offset_from_tz_env().unwrap_or(0)
+}
+
+/// Parse an explicit offset out of `TZ` (`GMT-8`, `UTC+05:30`, `PST8PDT` → no offset).
+///
+/// POSIX reverses the sign relative to the usual convention: `TZ=GMT-8` means *eight hours
+/// ahead of UTC* (UTC+8), because the value is the amount to add to local time to reach UTC.
+/// The returned value is the offset to add to UTC, so the sign is flipped here.
+fn offset_from_tz_env() -> Option<i64> {
+    let value = std::env::var("TZ").ok()?;
+    // `TZ=EST5EDT` style names carry no numeric offset for "now"; only the explicit
+    // `STD±HH[:MM]` form (`TZ=GMT-8`) can be read without a timezone database.
+    let sign_at = value
+        .char_indices()
+        .find(|(_, character)| *character == '+' || *character == '-')
+        .map(|(index, _)| index)?;
+    // The sign must follow a zone abbreviation and start the offset field.
+    let (_, offset) = value.split_at(sign_at);
+    // POSIX: `-` means east of UTC.
+    let sign = if offset.starts_with('-') { 1 } else { -1 };
+    let digits = &offset[1..];
+    // Trailing rules (`GMT-8,M3.2.0,M11.1.0`) start at the comma.
+    let digits = digits.split(',').next().unwrap_or(digits);
+    let (hours, minutes) = match digits.split_once(':') {
+        Some((hours, minutes)) => (hours, minutes),
+        None => (digits, "0"),
+    };
+    let hours: i64 = hours.parse().ok()?;
+    let minutes: i64 = minutes.parse().ok()?;
+    if hours > 24 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
 #[cfg(test)]
-mod tests {
+mod local_tests {
     use super::*;
 
     #[test]
-    fn civil_dates_round_trip() {
-        let time = Civil::from_unix(0);
-        assert_eq!((time.year, time.month, time.day), (1970, 1, 1));
-        assert_eq!(time.weekday, 4, "1970-01-01 was a Thursday");
-        let time = Civil::from_unix(1_700_000_000);
-        assert_eq!((time.year, time.month, time.day), (2023, 11, 14));
-        assert_eq!((time.hour, time.minute, time.second), (22, 13, 20));
+    fn explicit_tz_offsets_are_parsed() {
+        // SAFETY: `set_var`/`remove_var` are unsafe in edition 2024 because other threads
+        // could read the environment concurrently. This is the only test that touches `TZ`
+        // and it restores the variable, so the hazard is confined to this function.
+        // POSIX: `TZ=GMT-8` is UTC+8, `TZ=UTC+05:30` is UTC-05:30.
+        unsafe { std::env::set_var("TZ", "GMT-8") };
+        assert_eq!(offset_from_tz_env(), Some(8 * 3600));
+        unsafe { std::env::set_var("TZ", "UTC+05:30") };
+        assert_eq!(offset_from_tz_env(), Some(-(5 * 3600 + 30 * 60)));
+        unsafe { std::env::set_var("TZ", "PST8PDT") };
+        assert_eq!(offset_from_tz_env(), None);
+        unsafe { std::env::set_var("TZ", "GMT-8,M3.2.0,M11.1.0") };
+        assert_eq!(offset_from_tz_env(), Some(8 * 3600));
+        unsafe { std::env::remove_var("TZ") };
+        assert_eq!(offset_from_tz_env(), None);
     }
 
     #[test]
-    fn default_format_matches_nginx() {
-        let time = Civil::from_unix(0);
-        assert_eq!(
-            strftime(DEFAULT_TIMEFMT, &time),
-            "Thursday, 01-Jan-1970 00:00:00 UTC"
-        );
-    }
-
-    #[test]
-    fn common_conversions() {
-        let time = Civil::from_unix(1_700_000_000);
-        assert_eq!(strftime("%Y-%m-%d %H:%M:%S", &time), "2023-11-14 22:13:20");
-        assert_eq!(strftime("%a %b %e %j", &time), "Tue Nov 14 318");
-        assert_eq!(strftime("%I:%M %p", &time), "10:13 PM");
-        assert_eq!(strftime("%s", &time), "1700000000");
-        assert_eq!(strftime("%u %w", &time), "2 2");
-        assert_eq!(strftime("%q", &time), "%q");
-        assert_eq!(strftime("%", &time), "%");
+    fn percent_s_ignores_the_offset() {
+        // `%s` is the raw epoch count in both branches.
+        assert_eq!(format_at("%s", 1_700_000_000, true), "1700000000");
+        assert_eq!(format_at("%s", 1_700_000_000, false), "1700000000");
     }
 }

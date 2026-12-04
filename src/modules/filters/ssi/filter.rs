@@ -329,8 +329,10 @@ impl<'a> Renderer<'a> {
         } else if let Some(fetched) = self.state.variable_bytes(&name) {
             Some(fetched)
         } else if name == "date_local" {
-            Some(strftime::now_formatted(&String::from_utf8_lossy(&self.timefmt)).into_bytes())
+            // `localtime`: the machine's time zone (`ngx_http_ssi_date_gmt_local_variable`).
+            Some(strftime::now_local_formatted(&String::from_utf8_lossy(&self.timefmt)).into_bytes())
         } else if name == "date_gmt" {
+            // `gmtime`: always UTC.
             Some(strftime::now_formatted(&String::from_utf8_lossy(&self.timefmt)).into_bytes())
         } else {
             None

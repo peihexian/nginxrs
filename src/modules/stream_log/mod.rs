@@ -491,20 +491,13 @@ pub fn register(engine: &mut PhaseEngine) {
     engine.add(StreamPhase::Log, MODULE_NAME, Box::new(handle));
 }
 
-/// The process-wide table of opened access-log files, keyed by path.
+/// The process-wide table of opened access-log files, keyed by path
+/// (`open_file` in `ngx_cycle_t`).
 pub type FileTable = Arc<parking_lot::Mutex<HashMap<PathBuf, Arc<parking_lot::Mutex<LogFile>>>>>;
 
-/// The opened access-log files, shared by every scope (`open_file` in `ngx_cycle_t`).
-pub static FILES: parking_lot::Mutex<
-    Option<HashMap<PathBuf, Arc<Mutex<std::fs::File>>>>,
-> = parking_lot::Mutex::new(None);
-
-/// The published formats and files (`None` until the configuration is compiled).
-/// The process-wide file table, initialized on first use.
+/// The file table, created on first use.
 fn files_handle() -> Option<FileTable> {
-    static HANDLE: std::sync::OnceLock<
-        Arc<parking_lot::Mutex<HashMap<PathBuf, Arc<parking_lot::Mutex<LogFile>>>>>,
-    > = std::sync::OnceLock::new();
+    static HANDLE: std::sync::OnceLock<FileTable> = std::sync::OnceLock::new();
     Some(Arc::clone(HANDLE.get_or_init(|| {
         Arc::new(parking_lot::Mutex::new(HashMap::new()))
     })))

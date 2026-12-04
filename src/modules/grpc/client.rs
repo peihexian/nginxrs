@@ -184,10 +184,13 @@ pub async fn read_body(stream: &mut Stream) -> Result<(Vec<u8>, HeaderMap)> {
         }
     }
     // `grpc-status`/`grpc-message` arrive in the trailers (`ngx_http_grpc_filter`).
-    let trailers = match stream.response.trailers().await {
-        Ok(trailers) => trailers,
-        Err(_) => None,
-    };
+    //
+    // A missing trailer set is normal: the upstream may answer without one, and nginx treats
+    // that as "no `grpc-status`" rather than an error. A trailer read that *fails* is also
+    // not fatal here — the response body was already received, and the caller reports the
+    // missing status the same way nginx does (`ngx_http_grpc_filter` checks the header, not
+    // the trailer frame's arrival).
+    let trailers = stream.response.trailers().await.ok().flatten();
     let mut headers = HeaderMap::new();
     if let Some(trailers) = trailers {
         for (name, value) in trailers.iter() {

@@ -259,7 +259,8 @@ impl Builder {
                 IpAddr::V4(_) => self.tree4.insert_cidr(net, value),
                 IpAddr::V6(_) => self.tree6.insert_cidr(net, value),
             };
-            replaced.map_err(|()| node.error("invalid radix tree"))?;
+            // The network was just deleted, so the insert cannot report `NGX_BUSY`.
+            replaced.map_err(|error| node.error(format!("invalid radix tree: {error}")))?;
         }
         Ok(())
     }

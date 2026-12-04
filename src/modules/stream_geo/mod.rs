@@ -186,37 +186,20 @@ fn handler_geo(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
         name = Box::leak(rest.to_string().into_boxed_str());
     }
     let variable = name.to_string();
-    let mut ranges_mode = false;
-    let mut nocacheable = false;
-    let mut default_value: Option<Vec<u8>> = None;
-    let mut tree4 = RadixNode::default();
-    let mut tree6 = RadixNode::default();
-    let mut values: Vec<Vec<u8>> = Vec::new();
-    let mut value_index: HashMap<Vec<u8>, usize> = HashMap::new();
-    let mut ranges: Option<Vec<Vec<(u16, u16, usize)>>> = None;
-    let mut entries = Vec::new();
-    let mut intern = |value: &[u8], values: &mut Vec<Vec<u8>>, index: &mut HashMap<Vec<u8>, usize>| {
-        if let Some(existing) = index.get(value) {
-            return *existing;
-        }
-        let slot = values.len();
-        values.push(value.to_vec());
-        index.insert(value.to_vec(), slot);
-        slot
-    };
+    let mut builder = GeoBuilder::default();
     for child in directive.block()? {
         if child.args.len() == 1 && child.name == "ranges" {
-            if !entries.is_empty() {
+            if builder.entries != 0 {
                 return Err(child.error(
                     "the \"ranges\" directive must be the first directive inside \"geo\" block",
                 ));
             }
-            ranges_mode = true;
-            ranges.get_or_insert_with(|| vec![Vec::new(); 0x10000]);
+            builder.ranges_mode = true;
+            builder.ranges.get_or_insert_with(|| vec![Vec::new(); 0x10000]);
             continue;
         }
         if child.args.len() == 1 && child.name == "volatile" {
-            nocacheable = true;
+            builder.nocacheable = true;
             continue;
         }
         if child.name == "include" {
@@ -233,83 +216,95 @@ fn handler_geo(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
                 let (Some(key), Some(value)) = (fields.next(), fields.next()) else {
                     continue;
                 };
-                apply_entry(
-                    child,
-                    key,
-                    value,
-                    ranges_mode,
-                    &mut ranges,
-                    &mut tree4,
-                    &mut tree6,
-                    &mut default_value,
-                    &mut values,
-                    &mut value_index,
-                    &mut intern,
-                )?;
-                entries.push(());
+                builder.apply(child, key, value)?;
+                builder.entries += 1;
             }
             continue;
         }
         if child.args.len() != 2 {
             return Err(child.error("invalid number of the geo parameters"));
         }
-        apply_entry(
-            child,
-            &child.name,
-            &child.args[1],
-            ranges_mode,
-            &mut ranges,
-            &mut tree4,
-            &mut tree6,
-            &mut default_value,
-            &mut values,
-            &mut value_index,
-            &mut intern,
-        )?;
-        entries.push(());
+        builder.apply(child, &child.name, &child.args[1])?;
+        builder.entries += 1;
     }
-    let geo = StreamGeo {
-        variable: variable.clone(),
-        source,
-        default_value,
-        tree4,
-        tree6,
-        ranges,
-        values,
-        nocacheable,
-    };
+    let nocacheable = builder.nocacheable;
+    let geo = builder.finish(variable.clone(), source);
     let state = view.stream_state()?;
     let index = state.variable_index(&variable);
     state.variables.set_nocacheable(index, nocacheable);
     state.geo.push(std::sync::Arc::new(geo));
     Ok(())
 }
-
-/// `ngx_stream_geo_range` / `ngx_stream_geo_cidr` for one entry.
-#[allow(clippy::too_many_arguments)]
-fn apply_entry(
-    directive: &Directive,
-    key: &str,
-    value: &str,
+/// `ngx_stream_geo_ctx_t` plus its radix trees: the state one `geo {}` block builds.
+///
+/// Nginx keeps these in the directive's `conf` and passes pointers around; grouping them
+/// keeps the entry parser readable and mirrors the C context object.
+#[derive(Default)]
+struct GeoBuilder {
     ranges_mode: bool,
-    ranges: &mut Option<Vec<Vec<(u16, u16, usize)>>>,
-    tree4: &mut RadixNode,
-    tree6: &mut RadixNode,
-    default_value: &mut Option<Vec<u8>>,
-    values: &mut Vec<Vec<u8>>,
-    value_index: &mut HashMap<Vec<u8>, usize>,
-    intern: &mut dyn FnMut(&[u8], &mut Vec<Vec<u8>>, &mut HashMap<Vec<u8>, usize>) -> usize,
-) -> Result<()> {
-    let slot = intern(value.as_bytes(), values, value_index);
-    if key == "default" {
-        *default_value = Some(value.as_bytes().to_vec());
-        // `default 0.0.0.0/0` and `::/0` are inserted at the root of both trees.
-        tree4.value = Some(slot);
-        tree6.value = Some(slot);
-        return Ok(());
+    nocacheable: bool,
+    default_value: Option<Vec<u8>>,
+    tree4: RadixNode,
+    tree6: RadixNode,
+    values: Vec<Vec<u8>>,
+    value_index: HashMap<Vec<u8>, usize>,
+    ranges: Option<Vec<Vec<(u16, u16, usize)>>>,
+    /// How many entries were read, so `ranges` can be required to come first.
+    entries: usize,
+}
+
+impl GeoBuilder {
+    /// Intern a value, returning its slot (`ngx_stream_geo_ctx_t.values`).
+    fn intern(&mut self, value: &[u8]) -> usize {
+        if let Some(existing) = self.value_index.get(value) {
+            return *existing;
+        }
+        let slot = self.values.len();
+        self.values.push(value.to_vec());
+        self.value_index.insert(value.to_vec(), slot);
+        slot
     }
-    if ranges_mode {
-        // `start-end`.
+
+    /// `ngx_stream_geo_range` / `ngx_stream_geo_cidr` for one entry.
+    fn apply(&mut self, directive: &Directive, key: &str, value: &str) -> Result<()> {
+        let slot = self.intern(value.as_bytes());
+        if key == "default" {
+            self.default_value = Some(value.as_bytes().to_vec());
+            // `default 0.0.0.0/0` and `::/0` are inserted at the root of both trees.
+            self.tree4.value = Some(slot);
+            self.tree6.value = Some(slot);
+            return Ok(());
+        }
+        if self.ranges_mode {
+            return self.apply_range(directive, key, slot);
+        }
+        let cidr = match geo::parse_cidr(key) {
+            Ok(geo::CidrParse::Ok(cidr)) => cidr,
+            Ok(geo::CidrParse::MeaninglessBits(cidr)) => {
+                log::warn!(
+                    "{}:{}: low address bits of {key} are meaningless",
+                    directive.file.display(),
+                    directive.line
+                );
+                cidr
+            }
+            Err(error) => return Err(directive.error(error)),
+        };
+        let (root, bytes) = match cidr.network {
+            std::net::IpAddr::V4(address) => (&mut self.tree4, address.octets().to_vec()),
+            std::net::IpAddr::V6(address) => (&mut self.tree6, address.octets().to_vec()),
+        };
+        let mut node = root;
+        for index in 0..usize::from(cidr.prefix) {
+            let bit = (bytes[index / 8] >> (7 - (index % 8))) & 1;
+            node = node.children[bit as usize].get_or_insert_with(Default::default);
+        }
+        node.value = Some(slot);
+        Ok(())
+    }
+
+    /// `ranges`: one `start-end` pair, split over the `high` buckets.
+    fn apply_range(&mut self, directive: &Directive, key: &str, slot: usize) -> Result<()> {
         let Some((start, end)) = key.split_once('-') else {
             return Err(directive.error(format!("invalid range \"{key}\"")));
         };
@@ -324,10 +319,9 @@ fn apply_entry(
         if start > end {
             return Err(directive.error(format!("invalid range \"{key}\"")));
         }
-        let Some(table) = ranges.as_mut() else {
+        let Some(table) = self.ranges.as_mut() else {
             return Err(directive.error("internal range table missing"));
         };
-        // Split the range over the `high` buckets, one entry per bucket.
         let mut cursor = start;
         loop {
             let high = (cursor >> 16) as usize;
@@ -343,42 +337,23 @@ fn apply_entry(
             }
             cursor = segment_end + 1;
         }
-        return Ok(());
+        Ok(())
     }
-    let cidr = match geo::parse_cidr(key) {
-        Ok(geo::CidrParse::Ok(cidr)) => cidr,
-        Ok(geo::CidrParse::MeaninglessBits(cidr)) => {
-            log::warn!(
-                "{}:{}: low address bits of {key} are meaningless",
-                directive.file.display(),
-                directive.line
-            );
-            cidr
-        }
-        Err(error) => return Err(directive.error(error)),
-    };
-    match cidr.network {
-        std::net::IpAddr::V4(network) => {
-            let mut node = &mut *tree4;
-            let bytes = network.octets();
-            for index in 0..usize::from(cidr.prefix) {
-                let bit = (bytes[index / 8] >> (7 - (index % 8))) & 1;
-                node = node.children[bit as usize].get_or_insert_with(Default::default);
-            }
-            node.value = Some(slot);
-        }
-        std::net::IpAddr::V6(network) => {
-            let mut node = &mut *tree6;
-            let bytes = network.octets();
-            for index in 0..usize::from(cidr.prefix) {
-                let bit = (bytes[index / 8] >> (7 - (index % 8))) & 1;
-                node = node.children[bit as usize].get_or_insert_with(Default::default);
-            }
-            node.value = Some(slot);
+
+    fn finish(self, variable: String, source: Option<String>) -> StreamGeo {
+        StreamGeo {
+            variable,
+            source,
+            default_value: self.default_value,
+            tree4: self.tree4,
+            tree6: self.tree6,
+            ranges: self.ranges,
+            values: self.values,
+            nocacheable: self.nocacheable,
         }
     }
-    Ok(())
 }
+
 
 /// Publish the compiled blocks as variable providers.
 pub fn providers(
