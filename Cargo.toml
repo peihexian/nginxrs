@@ -46,6 +46,7 @@ regex = "1.12"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2.2"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha1 = { version = "0.10", features = ["default"] }
 sha2 = "0.10"
 tokio = { version = "1.48", features = ["full"] }
@@ -127,6 +128,14 @@ path = "tests/core/geo.rs"
 [[test]]
 name = "geoip"
 path = "tests/core/geoip.rs"
+
+[[test]]
+name = "content_modules"
+path = "tests/filters/content_modules.rs"
+
+[[test]]
+name = "native_content"
+path = "tests/modules/native_content.rs"
 
 [[test]]
 name = "gzip_static"

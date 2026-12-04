@@ -30,6 +30,8 @@ pub mod cache;
 pub mod content;
 mod grpc;
 pub mod engine;
+/// `ngx_http_mirror_module` at request time (background duplication).
+pub mod mirror;
 pub mod proxy;
 pub mod respond;
 pub mod route;

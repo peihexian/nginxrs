@@ -69,6 +69,41 @@ impl MapMode {
     }
 }
 
+/// What `ngx_http_map_uri_to_path` produced for one request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MapOutcome {
+    /// A filesystem path (not yet opened).
+    Path(PathBuf),
+    /// `alias`/`root` left the URI outside its own prefix (`NGX_DECLINED` in the C handler).
+    Declined,
+    /// The URI held something a path cannot contain (`NGX_HTTP_BAD_REQUEST`).
+    BadRequest,
+    /// The URI tried to leave the root (`NGX_HTTP_FORBIDDEN`).
+    Forbidden,
+}
+
+/// `ngx_http_map_uri_to_path` without the trailing NUL: the path a module would `open`.
+///
+/// `index`-less modules (`flv`, `mp4`) map the URI exactly like the static handler, including
+/// the `alias` prefix replacement, so the mapping lives here once.
+pub fn map_request_path(root: &Path, mode: &MapMode, uri: &str) -> MapOutcome {
+    let relative = match sanitize_uri(uri) {
+        Ok(path) => path,
+        Err(StatusCode::BAD_REQUEST) => return MapOutcome::BadRequest,
+        Err(_) => return MapOutcome::Forbidden,
+    };
+    // `ngx_http_map_uri_to_path`: `root` appends the URI, `alias` on a regex location appends
+    // it too, `alias` on a prefix location replaces the matched prefix.
+    let mapped = match mode {
+        MapMode::Root | MapMode::AliasAll => root.join(&relative),
+        MapMode::Alias { prefix_len } => match uri.get(*prefix_len..) {
+            Some(rest) => root.join(rest.trim_start_matches('/')),
+            None => return MapOutcome::Declined,
+        },
+    };
+    MapOutcome::Path(mapped)
+}
+
 /// Resolve a candidate with an explicit root/alias mapping (`ngx_http_map_uri_to_path`).
 pub async fn resolve_in(
     root: &Path,
@@ -248,9 +283,32 @@ pub async fn serve(
     }
     apply_filters(&mut response, view, location, state)?;
 
-    // `ngx_http_gunzip_filter_module` / `ngx_http_gzip_filter_module` run after the header
-    // filters and need the whole body, so the file is read before it is written.
-    if encode::enabled(location) {
+    // `ngx_http_charset_filter_module` may rewrite both the declaration and the body, so the
+    // body is read before it is written when the location has a charset.
+    if location
+        .get::<crate::modules::charset::conf::CharsetConf>()
+        .is_some()
+    {
+        let bytes = if head {
+            Vec::new()
+        } else {
+            read_range(path, start, body_len).await?
+        };
+        return relay_encoded(
+            session,
+            response,
+            encode::Body::new(bytes),
+            view,
+            location,
+            state,
+            head,
+        )
+        .await;
+    }
+    // `ngx_http_sub_filter_module` hands nginx a body it rewrites in place, so the file has to
+    // be read before it is written; `ngx_http_gunzip_filter_module` /
+    // `ngx_http_gzip_filter_module` need the whole body for the same reason.
+    if encode::enabled(location) || encode::rewrites_body(location) {
         let bytes = if head {
             Vec::new()
         } else {
@@ -316,8 +374,28 @@ async fn relay_encoded(
         head,
     )
     .map_err(internal)?;
+    // `ngx_http_addition_filter_module`: `add_before_body`/`add_after_body` wrap the body with
+    // the contents of the helper URIs. nginx runs the two as subrequests; here the helper is
+    // resolved through the same `root`/`alias` mapping the location uses, which is what the
+    // helper's own `location =` block would serve.
+    let mut wrapped = false;
+    if let Some(conf) = location.get::<crate::modules::addition::AdditionConf>() {
+        let before = crate::modules::addition::helper_body(location, conf.before_body.as_deref()).await;
+        let after = crate::modules::addition::helper_body(location, conf.after_body.as_deref()).await;
+        if !before.is_empty() || !after.is_empty() {
+            let mut body = Vec::with_capacity(before.len() + payload.bytes.len() + after.len());
+            body.extend_from_slice(&before);
+            body.extend_from_slice(&payload.bytes);
+            body.extend_from_slice(&after);
+            payload.bytes = body;
+            wrapped = true;
+        }
+    }
     let empty = head || payload.is_empty();
-    if !empty {
+    // `ngx_http_addition_header_filter` cleared `Content-Length` because the body changes; the
+    // header must stay absent, and the connection is closed by the length-less framing the
+    // writer uses for a rewritten body.
+    if !empty && !wrapped {
         response
             .insert_header("Content-Length", payload.len().to_string())
             .ok();
@@ -475,7 +553,9 @@ async fn serve_through_ssi(
     Ok(())
 }
 
-/// `add_header` (headers module) and the Lua header filter for a static response.
+/// `add_header` (headers module), the body filters that adjust headers
+/// (`ngx_http_addition_filter_module`, `ngx_http_sub_filter_module`) and the Lua header filter
+/// for a static response, in the order nginx chains them.
 fn apply_filters(
     response: &mut ResponseHeader,
     view: &RequestStateView,
@@ -484,6 +564,20 @@ fn apply_filters(
 ) -> Result<()> {
     if let Some(conf) = location.get::<HeadersConf>() {
         conf.apply(response, view).map_err(internal)?;
+    }
+    // `ngx_http_addition_header_filter`: only a `200` gets the additions, and the header
+    // filter clears `Content-Length`/`Accept-Ranges` and weakens the `ETag` because the body
+    // is about to change.
+    if let Some(conf) = location.get::<crate::modules::addition::AdditionConf>() {
+        let decision = crate::modules::addition::prepare(conf, response, false);
+        eprintln!(
+            "STATIC: addition decision={decision:?} headers={:?}",
+            response.headers.keys().map(|key| key.as_str()).collect::<Vec<_>>()
+        );
+    }
+    // `ngx_http_sub_header_filter`.
+    if let Some(conf) = location.get::<crate::modules::sub_filter::SubFilterConf>() {
+        crate::modules::sub_filter::adjust_headers(response, conf);
     }
     if let Some(hook) = location
         .get::<LuaConf>()
@@ -507,6 +601,57 @@ fn apply_filters(
     }
     Ok(())
 }
+/// `ngx_http_autoindex_handler` over a directory: every entry with its type, size and mtime.
+pub async fn directory_entries(path: &Path) -> Vec<crate::modules::autoindex::Entry> {
+    let Ok(mut reader) = tokio::fs::read_dir(path).await else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    while let Ok(Some(entry)) = reader.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // `ngx_open_dir`/`ngx_read_dir` skip nothing but `.`/`..`; the metadata of an
+        // unreadable entry makes it an `other` row rather than dropping it.
+        let metadata = entry.metadata().await.ok();
+        let is_dir = metadata.as_ref().is_some_and(|metadata| metadata.is_dir());
+        let is_file = metadata.as_ref().is_some_and(|metadata| metadata.is_file());
+        let size = metadata.as_ref().map_or(0, |metadata| metadata.len());
+        let mtime = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |elapsed| elapsed.as_secs());
+        entries.push(crate::modules::autoindex::Entry {
+            name,
+            is_dir,
+            is_file,
+            size,
+            mtime,
+        });
+    }
+    entries
+}
+
+/// Write a locally generated body (`ngx_http_output_filter` over a memory buffer).
+pub async fn serve_generated(
+    session: &mut Session,
+    content_type: &str,
+    body: &[u8],
+    head: bool,
+) -> Result<()> {
+    let mut response = ResponseHeader::build(StatusCode::OK, None)?;
+    insert(&mut response, CONTENT_TYPE.as_str(), content_type)?;
+    insert(&mut response, CONTENT_LENGTH.as_str(), &body.len().to_string())?;
+    session
+        .write_response_header(Box::new(response), head || body.is_empty())
+        .await?;
+    if !head && !body.is_empty() {
+        session
+            .write_response_body(Some(Bytes::copy_from_slice(body)), true)
+            .await?;
+    }
+    Ok(())
+}
+
 pub async fn serve_autoindex(
     session: &mut Session,
     path: &Path,

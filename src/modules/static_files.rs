@@ -11,7 +11,7 @@ use crate::modules::gzip_static;
 use crate::modules::PROVIDERS;
 use crate::modules::ctx::ModuleCtx;
 use crate::modules::location::LocationConf;
-use crate::modules::static_files::file::{MapMode, Resolved, resolve_in, serve, serve_autoindex};
+use crate::modules::static_files::file::{MapMode, Resolved, resolve_in, serve};
 use anyhow::Result;
 use http::{Method, StatusCode};
 use pingora_core::Result as PingoraResult;
@@ -29,7 +29,6 @@ pub struct StaticConf {
     pub alias: Option<PathBuf>,
     pub index: Option<Vec<String>>,
     pub try_files: Option<Vec<Template>>,
-    pub autoindex: Option<bool>,
 }
 
 impl LocationConf for StaticConf {}
@@ -49,9 +48,13 @@ impl Module for StaticModule {
         vec![
             spec("root", parse_root),
             spec("alias", parse_alias),
-            spec("index", parse_index),
             spec("try_files", parse_try_files),
             spec("autoindex", parse_autoindex),
+            // `ngx_http_autoindex_module` keeps its tuning on the same `loc_conf`; the helpers
+            // in `modules::autoindex` validate and apply them.
+            spec("autoindex_exact_size", parse_autoindex_knob),
+            spec("autoindex_format", parse_autoindex_knob),
+            spec("autoindex_localtime", parse_autoindex_knob),
         ]
     }
 }
@@ -80,16 +83,8 @@ fn parse_alias(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
     let alias = resolve_path(view.base_dir, &directive.args[0]);
     view.update_conf::<StaticConf>(|conf| conf.alias = Some(alias))
 }
-
-fn parse_index(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
-    let directive = view.directive;
-    if directive.has_block() || directive.args.is_empty() {
-        return Err(directive.error("expected one or more index files"));
-    }
-    let index = directive.args.clone();
-    view.update_conf::<StaticConf>(|conf| conf.index = Some(index))
-}
-
+// `index` is owned by `ngx_http_index_module` (`modules/index.rs`), which also runs the
+// handler that resolves it; the static handler only uses `StaticConf.index` as a fallback.
 fn parse_try_files(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
     let directive = view.directive;
     if directive.has_block() || directive.args.len() < 2 {
@@ -108,7 +103,34 @@ fn parse_autoindex(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
     let directive = view.directive;
     directive.expect_args(1)?;
     let enabled = parse_on_off(directive, &directive.args[0])?;
-    view.update_conf::<StaticConf>(|conf| conf.autoindex = Some(enabled))
+    view.update_conf::<crate::modules::autoindex::AutoindexConf>(|conf| conf.enable = enabled)
+}
+
+/// `autoindex_exact_size`, `autoindex_format` and `autoindex_localtime`.
+fn parse_autoindex_knob(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
+    let directive = view.directive;
+    directive.expect_args(1)?;
+    let update = crate::modules::autoindex::parse_directive(&directive.name, &directive.args[0])
+        .map_err(|error| directive.error(error.to_string()))?;
+    view.update_conf::<crate::modules::autoindex::AutoindexConf>(|conf| update.apply(conf))
+}
+
+/// The `root`/`alias` mapping of a location, for content handlers that map the URI themselves
+/// (`flv`, `random_index`, `mp4`).
+///
+/// Returns `(root, mode)`; a location without either directive yields `None`, exactly the
+/// condition under which `ngx_http_map_uri_to_path` has nothing to map.
+pub fn reference_path(
+    location: &crate::modules::location::Location,
+) -> (Option<PathBuf>, Option<crate::modules::static_files::file::MapMode>) {
+    let Some(conf) = location.get::<StaticConf>() else {
+        return (None, None);
+    };
+    match (&conf.alias, &conf.root) {
+        (Some(alias), _) => (Some(alias.clone()), Some(file::MapMode::AliasAll)),
+        (None, Some(root)) => (Some(root.clone()), Some(file::MapMode::Root)),
+        (None, None) => (None, None),
+    }
 }
 
 /// Serve the request from the filesystem when this location has a `root`.
@@ -158,6 +180,15 @@ pub async fn handle(ctx: &mut ModuleCtx<'_>) -> PingoraResult<bool> {
     }
 
     let method = ctx.session.req_header().method.clone();
+    // `ngx_http_index_handler` runs before the static handler: a `/` URI is answered by an
+    // index file (via an internal redirect), or by `index /absolute` directly.
+    if let Some(answered) = crate::modules::index::handle(ctx, &root, &mode, &uri)
+        .await
+        .map_err(crate::core::http_core::engine_error)?
+    {
+        return Ok(answered);
+    }
+
     if method != Method::GET && method != Method::HEAD {
         crate::modules::respond::text(
             ctx.session,
@@ -222,8 +253,28 @@ pub async fn handle(ctx: &mut ModuleCtx<'_>) -> PingoraResult<bool> {
                     .await?;
                     return Ok(true);
                 }
-                if conf.autoindex.unwrap_or(false) {
-                    serve_autoindex(ctx.session, &path, &uri, method == Method::HEAD).await?;
+                // `ngx_http_autoindex_handler`: a directory without an index file is listed when
+                // the location enables it, otherwise it is `403`.
+                if let Some(autoindex) =
+                    ctx.location.get::<crate::modules::autoindex::AutoindexConf>()
+                    && autoindex.enable
+                {
+                    let entries = crate::modules::static_files::file::directory_entries(&path).await;
+                    let (body, content_type) =
+                        crate::modules::autoindex::render(
+                            autoindex,
+                            &uri,
+                            &entries,
+                            &ctx.state.request.args,
+                            crate::modules::proxy_cache::now_seconds(),
+                        );
+                    crate::modules::static_files::file::serve_generated(
+                        ctx.session,
+                        content_type,
+                        body.as_bytes(),
+                        method == Method::HEAD,
+                    )
+                    .await?;
                     return Ok(true);
                 }
                 fallback = StatusCode::FORBIDDEN;

@@ -162,6 +162,9 @@ pub struct LimitReqConf {
     /// `limit_req_status`, default 503.
     pub status: u16,
     pub dry_run: bool,
+    /// `limit_req_log_level` (`NGX_LOG_ERR` by default,
+    /// `ngx_http_limit_req_merge_loc_conf`).
+    pub log_level: crate::core::log_level::LogLevel,
 }
 
 impl LocationConf for LimitReqConf {}
@@ -285,6 +288,11 @@ impl Module for LimitReqModule {
                 name: "limit_req_dry_run",
                 contexts: &[Context::Http, Context::Server, Context::Location],
                 handler: parse_dry_run,
+            },
+            DirectiveSpec {
+                name: "limit_req_log_level",
+                contexts: &[Context::Http, Context::Server, Context::Location],
+                handler: parse_log_level,
             },
         ]
     }
@@ -420,6 +428,15 @@ fn parse_status(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
     view.update_conf::<LimitReqConf>(|conf| conf.status = status)
 }
 
+/// `limit_req_log_level info|notice|warn|error;`.
+fn parse_log_level(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
+    let directive = view.directive;
+    directive.expect_args(1)?;
+    let level = crate::core::log_level::LogLevel::parse(&directive.args[0])
+        .ok_or_else(|| directive.error(format!("invalid log level \"{}\"", directive.args[0])))?;
+    view.update_conf::<LimitReqConf>(|conf| conf.log_level = level)
+}
+
 fn parse_dry_run(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
     let directive = view.directive;
     directive.expect_args(1)?;
@@ -461,14 +478,14 @@ pub async fn handle(ctx: &mut ModuleCtx<'_>) -> Result<Option<(u16, Option<Durat
                 } else {
                     LimitStatus::Rejected
                 });
-                log::warn!(
-                    target: "nginxrs::limit_req",
+                // `ngx_http_limit_req_module` reports the rejection at `limit_req_log_level`.
+                conf.log_level.log(&format!(
                     "limiting requests{}, excess: {}.{:03} by zone \"{}\"",
                     if conf.dry_run { ", dry run" } else { "" },
                     excess / 1000,
                     excess % 1000,
                     limit.zone.name
-                );
+                ));
                 if conf.dry_run {
                     continue;
                 }

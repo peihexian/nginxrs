@@ -50,12 +50,39 @@ target\debug\nginxrs.exe -c tmp_v/probe_full.conf -t
 | `gzip` `gzip_types` `gzip_min_length` `gzip_vary` `gzip_static` 等 | `ngx_http_gzip_filter_module` / `ngx_http_gzip_static_module` | `modules/gzip/`、`gzip_static.rs`、`filters/encode.rs` |
 | `gunzip` | `ngx_http_gunzip_filter_module` | `modules/gunzip/` |
 | `grpc_pass` 及 `grpc_*` | `ngx_http_grpc_module` | `modules/grpc/` + `core/http_core/grpc.rs`（h2 crate） |
+| `index` `valid_referers` `json_set` `charset` `charset_map` | `ngx_http_index_module` 等四个模块 | `modules/index.rs`、`referer.rs`、`json/`、`charset/` |
 | `geoip_country` `geoip_city` `geoip_org` `geoip_proxy` `geoip_proxy_recursive` | `ngx_http_geoip_module` | `modules/geoip/`：内置 MaxMind DB 只读解析器，16 个变量 |
 | `gzip` `gzip_types` `gzip_min_length` `gzip_vary` `gzip_static` 等 | `ngx_http_gzip_filter_module` / `ngx_http_gzip_static_module` | `modules/gzip/`、`gzip_static.rs`、`filters/encode.rs` |
 | `gunzip` | `ngx_http_gunzip_filter_module` | `modules/gunzip/` |
 | `grpc_pass` 及 `grpc_*` | `ngx_http_grpc_module` | `modules/grpc/` + `core/http_core/grpc.rs`（h2 crate） |
+| `index` `valid_referers` `json_set` `charset` `charset_map` | `ngx_http_index_module` 等四个模块 | `modules/index.rs`、`referer.rs`、`json/`、`charset/` |
 | `error_log` 在 http/server/location | 核心 | 接受，统一走进程日志并记告警 |
 | `fastcgi_param` `uwsgi_*` `scgi_*` | 三个上游协议模块 | `modules/upstream_protocols.rs`：按 nginx 的 setter 校验参数，协议未实现，`-t` 通过但会在日志中说明 |
+| `map` `map_hash_max_size` `map_hash_bucket_size` | `ngx_http_map_module` | `modules/map/`：通配/精确/正则/`default` 的查找表 + 每块一个变量 |
+| `split_clients` | `ngx_http_split_clients_module` | `modules/split_clients.rs` + `core/murmur.rs`（`ngx_murmur_hash2` 原样移植） |
+| `secure_link` `secure_link_md5` `secure_link_secret` | `ngx_http_secure_link_module` | `modules/secure_link.rs`，`$secure_link`/`$secure_link_expires` |
+| `modern_browser` `ancient_browser` `*_browser_value` | `ngx_http_browser_module` | `modules/browser.rs`，`$modern_browser`/`$ancient_browser`/`$msie` |
+| `degradation` | `ngx_http_degradation_module` | `modules/degradation.rs`，`$degraded` |
+| `mirror` `mirror_request_body` | `ngx_http_mirror_module` | `modules/mirror.rs` + `core/http_core/mirror.rs`（precontent 阶段后台重放） |
+| `add_before_body` `add_after_body` `addition_types` | `ngx_http_addition_filter_module` | `modules/addition.rs`：头部决策 + 按 `root`/`alias` 读取辅助 URI 并包裹正文 |
+| `sub_filter` `sub_filter_once` `sub_filter_last_modified` `sub_filter_types` | `ngx_http_sub_filter_module` | `modules/sub_filter.rs`，经 `filters/encode.rs` 接入正文链 |
+| `autoindex_exact_size` `autoindex_format` `autoindex_localtime` | `ngx_http_autoindex_module` | `modules/autoindex.rs`（html/xml/json/jsonp） |
+| `empty_gif` | `ngx_http_empty_gif_module` | `modules/empty_gif.rs` |
+| `flv` | `ngx_http_flv_module` | `modules/flv.rs` |
+| `random_index` | `ngx_http_random_index_module` | `modules/random_index.rs` |
+| `limit_req_log_level` `limit_conn_log_level` | 限流模块 | `core/log_level.rs` + 两个模块的 loc_conf |
+
+## 本轮同步修正的 C 语义差异
+
+补齐上述模块时对照 C 源码发现的既有偏差，一并修正：
+
+- `if ($a = value)` 曾被当作数值比较（`$a = ""` 会对持有 `"0"` 的变量成立）。`ngx_http_script_equal_code` 是逐字节比较，已改为字节比较——否则 `secure_link` 的 `if ($secure_link = "")` 会把过期签名误判为无效。
+- `if ( $a = "" )` 的空操作数在分词清洗时被丢弃，导致 `if` 无法表达“变量未找到”；现在只清理紧贴括号的空参数。
+- `Template::parse` 把 `$http_user_agent`、`$secure_link_expires` 截成 `$http` + 字面量；已内置 nginx 多词变量名表（`core/variables.rs` 的 `RESERVED_VARIABLES`），并让 `RequestState::variable` 采用同一规则。
+- 模块 provider 现在优先于核心内置取值（`ngx_http_get_indexed_variable` 先查模块表）；`geo`/`json_set`/`map`/`split_clients` 的变量在编译成功后统一发布到请求期变量表。
+- `$arg_<name>` 变量缺失，`$request_length`/`$bytes_sent`/`$time_iso8601`/`$connection`/`$nginx_version` 补齐。
+- `sub_filter`/`addition` 的 `types` 初值改为 nginx 的 `text/html`，而不再是空表。
+- 只配置 `random_index`/`flv` 的 location 之前不再服务静态文件；现在它们与 nginx 一样继承外层 `root` 并映射 URI。
 
 ## 其它修正（由真实配置暴露）
 

@@ -64,7 +64,10 @@ src/
 - **Lua**：`access_by_lua_*`、`rewrite_by_lua_*`、`content_by_lua_*`、`header_filter_by_lua_*`，见下文 API。
 - **流媒体分发**：HLS (`.m3u8/.ts`)、DASH (`.mpd/.m4s`)、MP4 等文件的 MIME、流式分块与 Range；反代路径默认按
   `proxy_buffering` 走事件管道缓冲（内存 + `proxy_temp_path` 临时文件），可用 `proxy_buffering off` 改成逐块转发。
-- **运维**：`-t` 配置检查、`-T` 导出全部生效配置、`-b` 格式化排版美化、`-r` 重建干净的配置目录、Nginx combined 风格访问日志、Rust/env_logger 运行日志。
+- **变量与分流**：`map`（hostnames 通配、大小写不敏感精确键、`~`/`~*` 正则、`default`、`include`）、`split_clients`（`ngx_murmur_hash2` 分桶）、`secure_link`（`secure_link_md5` 与旧式 `secure_link_secret`）、`browser`（`$modern_browser`/`$ancient_browser`/`$msie`）、`degradation`（`$degraded`）；`$arg_<name>` 等参数变量。
+- **内容处理器**：`empty_gif`、`flv`（`?start=` 前插 FLV 头）、`random_index`；`autoindex` 的 `html`/`xml`/`json`/`jsonp` 与 `autoindex_exact_size`/`autoindex_localtime`。
+- **响应过滤器**：`sub_filter`（跨缓冲匹配、`sub_filter_once`、`sub_filter_types`、`sub_filter_last_modified`）、`add_before_body`/`add_after_body`（`addition_types`；清 `Content-Length`/`Accept-Ranges`、弱化 `ETag`）、`mirror`（后台重放请求）。
+- **运维**：`-t` 配置检查、`-T` 导出全部生效配置、`-b` 格式化排版美化、`-r` 重建干净的配置目录、Nginx combined 风格访问日志、Rust/env_logger 运行日志；`limit_req_log_level`/`limit_conn_log_level`。
 
 ## 构建与运行
 
@@ -372,6 +375,7 @@ cargo clippy --all-targets -- -D warnings
 | | `realip.rs` | realip 改写 `$remote_addr`、保留 `$realip_remote_addr`、`proxy_set_header` 透传、未配置受信网段时不改写 |
 | | `access_and_limits.rs` | `allow`/`deny` 的 CIDR 匹配、`limit_req` 429 与 `$limit_req_status`、`limit_conn` 并发拒绝、`stub_status` 与 Prometheus |
 | | `lifecycle.rs` | `-s reload` 生效且坏配置被拒、`-s stop` 真正退出并关闭端口 |
+| `tests/modules` | `native_content.rs` | `map`/`split_clients`/`secure_link`/`browser`/`mirror` 变量与签名、`empty_gif`/`flv`/`random_index`、`sub_filter`、`addition`、`autoindex` 的 json/xml/人类可读格式 |
 | `tests/proxy` | `request_shaping.rs` | `proxy_set_header` 变量求值、`proxy_pass` 前缀替换、未知 `proxy_*` 指令报错 |
 | | `response_rewriting.rs` | `proxy_redirect` 三种行为、`proxy_cookie_*`、`proxy_method`、`proxy_pass_request_body`、`proxy_set_body` |
 | | `next_upstream.rs` | `http_503` 重试、默认不重试状态码、连接错误默认重试、`off`、`tries`、非幂等请求需 `non_idempotent` |
@@ -408,9 +412,10 @@ cargo clippy --all-targets -- -D warnings
 
 当前版本尚未实现：
 
-- `alias`、`if`、命名 location、多区间 Range、完整变量集合。
-- FastCGI/uWSGI/SCGI、gRPC 专用配置、缓存（Pingora Cache）、认证（`auth_basic`、`auth_request`）、动态模块。
-- `ssl_verify_client`、`ssl_ciphers`、`ssl_session_*`、OCSP。
+- 多区间 Range、完整变量集合（`$upstream_*` 只提供 `$upstream_addr`/`$upstream_cache_status`）。
+- FastCGI/uWSGI/SCGI 协议（`fastcgi_*`/`uwsgi_*`/`scgi_*` 仅解析校验）、动态模块。
+- `auth_request`、`dav`、`mp4`、`image_filter`、`xslt`、`userid`、`secure_link` 之外的签名方案。
+
 - RTMP 推流/拉流、转码、DRM。当前“流媒体”是 HLS/DASH/VOD 分发与流式反代，不是媒体处理服务器。
 
 建议下一阶段：Pingora Cache 集成、`auth_basic`/`auth_request`、`map`/`geo` 变量、

@@ -19,6 +19,10 @@ pub struct ModuleCtx<'a> {
     /// Pattern of the selected location (`^~ /a/`, `~ \.php$`, …), for `root`/`alias` mapping.
     pub prefix: String,
     pub responded: bool,
+    /// URI a handler asked to redirect to (`ngx_http_internal_redirect`). The content phase
+    /// reads it after the handler returns and looks the URI up again, which is what the C
+    /// phase engine does when `r->uri` has been replaced.
+    pub redirect: Option<String>,
 }
 
 impl<'a> ModuleCtx<'a> {
@@ -31,6 +35,16 @@ impl<'a> ModuleCtx<'a> {
         Self::with_mime(session, state, location, server_name, MimeConfig::default())
     }
 
+    /// Attach the engine so a handler can restart location lookup
+    /// (`ngx_http_internal_redirect` keeps the request and runs the phases again).
+    ///
+    /// The handle is installed by the content phase, which is the only place that can drive a
+    /// second lookup with a live session; handlers that only inspect the filesystem leave it
+    /// unset.
+    /// Record an internal redirect (`ngx_http_internal_redirect`).
+    pub fn redirect(&mut self, uri: &str) {
+        self.redirect = Some(uri.to_string());
+    }
     /// Attach the selected location pattern, used by `root`/`alias` mapping.
     pub fn with_prefix(mut self, prefix: &str) -> Self {
         self.prefix = prefix.to_string();
@@ -51,6 +65,7 @@ impl<'a> ModuleCtx<'a> {
             server_name,
             mime,
             prefix: String::new(),
+            redirect: None,
             responded: false,
         }
     }

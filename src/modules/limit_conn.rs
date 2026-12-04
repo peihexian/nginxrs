@@ -95,6 +95,8 @@ pub struct LimitConnConf {
     pub limits: Vec<ConnSpec>,
     pub status: u16,
     pub dry_run: bool,
+    /// `limit_conn_log_level` (`NGX_LOG_ERR` by default, `ngx_http_limit_conn_merge_loc_conf`).
+    pub log_level: crate::core::log_level::LogLevel,
 }
 
 impl LocationConf for LimitConnConf {}
@@ -221,6 +223,11 @@ impl Module for LimitConnModule {
                 contexts: &[Context::Http, Context::Server, Context::Location],
                 handler: parse_dry_run,
             },
+            DirectiveSpec {
+                name: "limit_conn_log_level",
+                contexts: &[Context::Http, Context::Server, Context::Location],
+                handler: parse_log_level,
+            },
         ]
     }
 }
@@ -336,6 +343,15 @@ fn parse_dry_run(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
     view.update_conf::<LimitConnConf>(|conf| conf.dry_run = enabled)
 }
 
+/// `limit_conn_log_level info|notice|warn|error;`.
+fn parse_log_level(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
+    let directive = view.directive;
+    directive.expect_args(1)?;
+    let level = crate::core::log_level::LogLevel::parse(&directive.args[0])
+        .ok_or_else(|| directive.error(format!("invalid log level \"{}\"", directive.args[0])))?;
+    view.update_conf::<LimitConnConf>(|conf| conf.log_level = level)
+}
+
 /// `NGX_HTTP_PREACCESS_PHASE` connection limiting.
 ///
 /// On success the taken slots are stored in the request so they are released when the
@@ -369,12 +385,12 @@ pub async fn handle(ctx: &mut ModuleCtx<'_>) -> Result<Option<u16>> {
         }
         // Release anything taken so far before answering, like `cleanup_all`.
         drop(std::mem::take(&mut held));
-        log::warn!(
-            target: "nginxrs::limit_conn",
+        // `ngx_http_limit_conn_module` reports the rejection at `limit_conn_log_level`.
+        conf.log_level.log(&format!(
             "limiting connections{} by zone \"{}\"",
             if conf.dry_run { ", dry run" } else { "" },
             spec.zone.name
-        );
+        ));
         ctx.state.insert(LimitConnStatusSlot(if conf.dry_run {
             LimitConnStatus::RejectedDryRun
         } else {

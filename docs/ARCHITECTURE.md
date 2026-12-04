@@ -46,6 +46,18 @@ main.rs ──► config.rs ──► core/http_core.rs（请求引擎）
 
 | 模块 | 目录与文件 | 职责 |
 |---|---|---|
+| map | `modules/map/mod.rs` | `map` 指令、块解析入口、变量注册 |
+| | `modules/map/table.rs` | 编译后的查找表（hostnames 通配、大小写不敏感精确键、正则）与 `MapVariable` |
+| split_clients | `modules/split_clients.rs` | 百分比阈值推导、`ngx_murmur_hash2` 分桶、变量 |
+| secure_link | `modules/secure_link.rs` | 签名校验（base64url MD5 / 旧式 hex）、`$secure_link`、`$secure_link_expires` |
+| browser | `modules/browser.rs` | `ngx_http_modern_browser_mask_t` 与版本打包、`$modern_browser`/`$ancient_browser`/`$msie` |
+| mirror | `modules/mirror.rs` + `core/http_core/mirror.rs` | 目标列表与合并规则；precontent 阶段的后台重放 |
+| sub_filter / addition | `modules/sub_filter.rs`、`modules/addition.rs` | 正文改写与响应头调整，经 `filters/encode.rs` 与 `static_files/file.rs` 接入 |
+| autoindex | `modules/autoindex.rs` | 四种输出格式、排序、大小/时间列 |
+| 单文件内容处理器 | `modules/empty_gif.rs`、`modules/flv.rs`、`modules/random_index.rs` | 各自的 `ngx_http_*_handler` |
+
+| 模块 | 目录与文件 | 职责 |
+|---|---|---|
 | rewrite | `modules/rewrite/mod.rs` | 指令、`rewrite`/`return` 解析、阶段处理器 |
 | | `modules/rewrite/condition.rs` | `if` 条件、`set`、`break` 与求值 |
 | upstream | `modules/upstream/mod.rs` | `upstream` 块、`server` 行、负载均衡选择 |
@@ -67,6 +79,10 @@ main.rs ──► config.rs ──► core/http_core.rs（请求引擎）
 | gunzip | `modules/gunzip/` | `gunzip`/`gunzip_buffers` 与 inflate |
 | gzip_static | `modules/gzip_static.rs` | `.gz` 兄弟文件的内容处理器 |
 | 编码链 | `modules/filters/encode.rs` | 统一 `gunzip` → `gzip` 的响应体变换 |
+| index | `modules/index.rs` | `ngx_http_index_handler`（内容阶段，内部跳转） |
+| referer | `modules/referer.rs` | `valid_referers` 与 `$invalid_referer` |
+| json | `modules/json/`（`conf.rs`、`path.rs`、`filter_json.rs`） | `json_set` 变量、路径语法、文档解析 |
+| charset | `modules/charset/`（`conf.rs`、`map.rs`、`recode.rs`、`filter.rs`） | `charset_map`、转码与响应头 |
 | grpc | `modules/grpc/conf.rs` | `grpc_*` 指令（复用 `proxy` 的 upstream/TLS 配置） |
 | | `modules/grpc/request.rs` | `ngx_http_grpc_create_request`（伪首部与字段过滤） |
 | | `modules/grpc/response.rs` | `:status`、隐藏头、trailers |
@@ -105,12 +121,13 @@ main.rs ──► config.rs ──► core/http_core.rs（请求引擎）
 | 阶段 | 当前模块 |
 |---|---|
 | `POST_READ` | `realip`：在任何模块观察 `$remote_addr` 之前改写 |
-| `FIND_CONFIG` | `http_core`：`server_name` 与 `location` 选择 |
+| `FIND_CONFIG` | `http_core`：`server_name` 与 `location` 选择；同时发布 `browser`/`secure_link` 的 loc_conf，供后续 `if` 使用 |
 | `REWRITE` | `rewrite`：`if`/`set`/`break` 动作、`rewrite` 规则、`return` |
 | `PREACCESS` | `limit_conn`、`limit_req` |
 | `ACCESS` | `auth_basic`、`access`（allow/deny）、`lua` 的 `access_by_lua_*` |
-| `CONTENT` | `lua` 内容处理器、`proxy`、`static`（含 SSI 过滤） |
-| 响应头过滤 | `expires` + `add_header`、`proxy_hide_header`、Lua header filter |
+| `PRECONTENT` | `mirror`（后台重放请求）、`secure_link` 求值 |
+| `CONTENT` | `random_index`、`empty_gif`、`flv`、`lua` 内容处理器、`proxy`/`grpc`、`static`（含 `autoindex`、SSI、`sub_filter`） |
+| 响应头过滤 | `expires` + `add_header`、`addition`、`sub_filter`、`proxy_hide_header`、Lua header filter |
 | 状态端点 | `stub_status`、`prometheus_metrics` 在 content 阶段直接应答 |
 | `LOG` | `log`（combined 格式） |
 
@@ -178,9 +195,26 @@ accept ─► Bridge::process_new
 | `ngx_http_gunzip_filter_module` | `gunzip/` |
 | `ngx_http_gzip_static_module` | `gzip_static.rs` |
 | `ngx_http_grpc_module` | `grpc/` + `core/http_core/grpc.rs` |
+| `ngx_http_index_module` | `index.rs` |
+| `ngx_http_referer_module` | `referer.rs` |
+| `ngx_http_json_module` | `json/` |
+| `ngx_http_charset_filter_module` | `charset/` |
 | `ngx_http_geo_module` | `geo/`（`mod.rs`、`conf.rs`、`lookup.rs`、`parser.rs`） |
 | `ngx_http_geoip_module` | `geoip/`（`mod.rs`、`conf.rs`、`mmdb.rs`） |
 | `ngx_http_fastcgi/uwsgi/scgi_module`（仅配置） | `upstream_protocols.rs` |
+| `ngx_http_map_module` | `map/`（`mod.rs`、`table.rs`） |
+| `ngx_http_split_clients_module` | `split_clients.rs`（+ `core/murmur.rs`） |
+| `ngx_http_secure_link_module` | `secure_link.rs` |
+| `ngx_http_browser_module` | `browser.rs` |
+| `ngx_http_degradation_module` | `degradation.rs` |
+| `ngx_http_mirror_module` | `mirror.rs` + `core/http_core/mirror.rs`（重放请求） |
+| `ngx_http_sub_filter_module` | `sub_filter.rs`（经 `filters/encode.rs` 接入 body 链） |
+| `ngx_http_addition_filter_module` | `addition.rs` |
+| `ngx_http_autoindex_module` | `autoindex.rs`（由 `static_files.rs` 调用） |
+| `ngx_http_empty_gif_module` | `empty_gif.rs` |
+| `ngx_http_flv_module` | `flv.rs` |
+| `ngx_http_random_index_module` | `random_index.rs` |
+| 日志级别 | `core/log_level.rs`（`limit_req_log_level`、`limit_conn_log_level`） |
 | `ngx_http_lua_module` | `lua.rs` |
 | 请求体限制 | `body.rs` |
 | 配置重载 | `core/reload.rs` |

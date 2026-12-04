@@ -45,6 +45,21 @@ pub fn enabled(location: &Location) -> bool {
             .is_some_and(|conf| conf.enabled)
 }
 
+/// Whether the location changes the body outside the encoding chain (`sub_filter`,
+/// `add_before_body`, `add_after_body`).
+///
+/// `ngx_http_sub_filter_module` and the encoding filters all need the complete body, so the
+/// static handler has to read the file instead of streaming it.
+pub fn rewrites_body(location: &Location) -> bool {
+    location
+        .get::<crate::modules::sub_filter::SubFilterConf>()
+        .is_some_and(|conf| !conf.rules.is_empty())
+        // `add_before_body`/`add_after_body` build a new body around the original one.
+        || location
+            .get::<crate::modules::addition::AdditionConf>()
+            .is_some_and(|conf| conf.active())
+}
+
 /// Apply `gunzip` and `gzip` to a finished response.
 ///
 /// Returns `true` when the body changed, so the caller can skip a rewrite it would repeat.
@@ -72,7 +87,36 @@ pub fn apply(
             let _ = length;
         }
     }
-    let mut changed = crate::modules::gunzip::filter::decompress(
+    // `ngx_http_charset_filter_module` sits between the response and the encoding filters.
+    let mut changed = crate::modules::charset::filter::apply(
+        response,
+        body,
+        view,
+        location,
+        state,
+    )?;
+    // `ngx_http_sub_filter_module`: rewrite the text body before it is encoded
+    // (`ngx_http_sub_body_filter` runs below the charset filter and above `gzip`).
+    if let Some(conf) = location.get::<crate::modules::sub_filter::SubFilterConf>()
+        && !conf.rules.is_empty()
+        && !header_only
+    {
+        let content_type = response
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        if conf.handles_type(&content_type) {
+            let rewritten = crate::modules::sub_filter::apply(conf, &body.bytes, &mut |name| {
+                state.variable(name)
+            });
+            changed |= rewritten != body.bytes;
+            body.bytes = rewritten;
+            crate::modules::sub_filter::adjust_headers(response, conf);
+        }
+    }
+    changed |= crate::modules::gunzip::filter::decompress(
         response,
         body,
         view,

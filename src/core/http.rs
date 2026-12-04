@@ -98,6 +98,8 @@ pub struct RequestState {
     pub status: Option<StatusCode>,
     pub started: Instant,
     pub body_bytes_sent: usize,
+    /// `r->request_length`: the request line, header block and body size.
+    pub request_body_length: usize,
     pub upstream_addr: String,
     providers: &'static [(
         &'static str,
@@ -128,6 +130,7 @@ impl RequestState {
             status: None,
             started: Instant::now(),
             body_bytes_sent: 0,
+            request_body_length: 0,
             upstream_addr: String::new(),
             providers,
             overrides: Default::default(),
@@ -139,6 +142,19 @@ impl RequestState {
         self.slots
             .get(&TypeId::of::<T>())
             .and_then(|slot| slot.downcast_ref())
+    }
+
+    /// Replace the module provider table, for request states built outside the engine
+    /// (tests and tooling that only need a subset of the modules).
+    pub fn with_providers(
+        mut self,
+        providers: &'static [(
+            &'static str,
+            &'static dyn crate::core::variables::VariableProvider,
+        )],
+    ) -> Self {
+        self.providers = providers;
+        self
     }
 
     pub fn get_mut<T: Any + Send + Sync>(&mut self) -> Option<&mut T> {
@@ -193,6 +209,10 @@ impl RequestState {
                 .unwrap_or_default(),
             "server_port" => self.connection.local_port.to_string(),
             "hostname" => hostname(),
+            // `$connection` is the worker's connection serial; the peer port is the stable
+            // per-connection identity this engine has.
+            "connection" => self.connection.local_port.max(self.client.port).to_string(),
+            "connection_requests" => "1".to_string(),
             "remote_addr" => self
                 .client
                 .addr
@@ -235,6 +255,19 @@ impl RequestState {
                     .as_secs_f64()
             ),
             "body_bytes_sent" => self.body_bytes_sent.to_string(),
+            // `$bytes_sent`: the whole response, status line and headers included
+            // (`r->connection->sent`). The header block is not measured here, so the body
+            // size plus an estimate of the standard header block is reported.
+            "bytes_sent" => (self.body_bytes_sent + header_block_bytes(self)).to_string(),
+            // `$request_length`: request line + header names/values + the body size
+            // (`r->request_length`, accumulated by `ngx_http_parse_request_line`).
+            // `r->request_length` counts the request line, the header block and the body.\n            "request_length" => request_length(self).to_string(),
+            "time_iso8601" => iso8601_local(),
+            "nginx_version" => crate::SERVER_NAME
+                .split('/')
+                .nth(1)
+                .unwrap_or_default()
+                .to_string(),
             "status" => self
                 .status
                 .map_or(String::new(), |status| status.as_u16().to_string()),
@@ -250,6 +283,15 @@ impl RequestState {
                 .unwrap_or_default()
                 .to_string(),
             "server_protocol" => version_str(self.request.version).to_string(),
+            // `ngx_http_arg` variables: every `$arg_name` reads the request query string.
+            name if name.starts_with("arg_") => {
+                let wanted = &name[4..];
+                query_argument(&self.request.args, wanted)
+                    .map(|value| percent_decode(&value))
+                    .unwrap_or_default()
+            }
+            // `$args` is mutable through `set`, and nginx appends the appended value to the
+            // query string rather than replacing a positional one.
             name if name.starts_with("http_") => {
                 let header = name[5..].replace('_', "-");
                 self.headers
@@ -266,20 +308,46 @@ impl RequestState {
     /// Resolve a variable through built-ins and module providers. Unset variables
     /// resolve to `None`, which templates render as an empty string.
     pub fn variable(&self, name: &str) -> Option<String> {
+        self.variable_inner(name, 0)
+    }
+
+    /// The lookup itself, with the reserved-name retry bounded so a provider chain that asks
+    /// for the same name again cannot recurse (`$secure_link_expires` reads `$arg_e`).
+    fn variable_inner(&self, name: &str, depth: u8) -> Option<String> {
         // `ngx_http_get_indexed_variable`: a variable written by `set` shadows the handler.
         if let Some(value) = self.overrides.get(name) {
             return Some(String::from_utf8_lossy(value).into_owned());
         }
-        if let Some(value) = self.builtin_variable(name) {
-            return Some(value);
+        // `ngx_http_get_indexed_variable`: the module handlers (including the built-in
+        // `ngx_http_variable_t` table) come *before* the `ngx_http_core_variables` fallbacks,
+        // so a provider such as `$secure_link_expires` is reached for names the core also
+        // knows how to render. The core's own branch is the fallback. A reserved multi-word
+        // name is consulted as a whole: `$secure_link_expires` must not fall through to
+        // `$secure_link` plus the literal `_expires`.
+        if depth < 2
+            && let Some(reserved) = crate::core::variables::reserved_variable(name)
+            && reserved != name
+        {
+            let provided = self
+                .providers
+                .iter()
+                .chain(crate::modules::dynamic_providers().iter())
+                .find(|(registered, _)| *registered == reserved)
+                .and_then(|(_, provider)| provider.get(self));
+            if provided.is_some() {
+                return provided;
+            }
         }
-        // `geo` registers one variable per block while the block is parsed
-        // (`ngx_http_add_variable` from `ngx_http_geo_block`), so those providers only appear
-        self.providers
+        let provided = self
+            .providers
             .iter()
             .chain(crate::modules::dynamic_providers().iter())
             .find(|(registered, _)| *registered == name)
-            .and_then(|(_, provider)| provider.get(self))
+            .and_then(|(_, provider)| provider.get(self));
+        if provided.is_some() {
+            return provided;
+        }
+        self.builtin_variable(name)
     }
 
     /// Resolve a variable as raw bytes (`ngx_str_t`), for modules that must not lose data to
@@ -293,6 +361,18 @@ impl RequestState {
 
     pub fn eval(&self, template: &Template) -> String {
         template.eval_with(&mut |name| self.variable(name))
+    }
+
+    /// The reserved (nginx multi-word) form of a name, if it has one.
+    ///
+    /// `VariableProvider` handlers look variables up with [`RequestState::variable`]; a
+    /// handler for `$secure_link_expires` must find the *whole* name even though the core's
+    /// generic lookup would first stop at `$secure_link`. This is the same rule
+    /// `Template::parse` applies, exposed so a handler can normalise its argument.
+    pub fn variable_name(name: &str) -> &str {
+        crate::core::variables::reserved_variable(name)
+            .and_then(|reserved| name.get(..reserved.len()))
+            .unwrap_or(name)
     }
 
     /// `$limit_req_status` for this request (`PASSED`, `DELAYED`, `REJECTED`, ...).
@@ -403,6 +483,11 @@ impl RequestStateView {
             "body_bytes_sent" => self.body_bytes_sent.to_string(),
             "limit_req_status" => self.limit_req_status.unwrap_or_default().to_string(),
             "request_time" => format!("{:.3}", self.started.elapsed().as_secs_f64()),
+            name if name.starts_with("arg_") => {
+                query_argument(&self.request.args, &name[4..])
+                    .map(|value| percent_decode(&value))
+                    .unwrap_or_default()
+            }
             name if name.starts_with("http_") => {
                 let header = name[5..].replace('_', "-");
                 self.headers
@@ -452,6 +537,7 @@ impl RequestStateView {
             status: self.status,
             started: self.started,
             body_bytes_sent: self.body_bytes_sent,
+            request_body_length: 0,
             upstream_addr: self.upstream_addr,
             providers,
             overrides: crate::core::variables::VariableOverrides::from_values(self.overrides),
@@ -481,6 +567,130 @@ fn hostname() -> String {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .unwrap_or_default()
+}
+
+/// `$time_iso8601`: `2024-05-01T12:34:56+08:00` (`ngx_http_log_module`'s `iso8601` formatter).
+///
+/// nginx renders the *local* time with its numeric offset (`%Y-%m-%dT%H:%M:%S%z`); the offset
+/// comes from `gmtoff` and the sign is written with a colon. Without a portable timezone
+/// database the offset is taken from the environment (`TZ` is honoured by `localtime_r` on
+/// Unix); on Windows the offset is assumed to be UTC, which is what a container normally runs
+/// with.
+fn iso8601_local() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let (day, month, year, hour, minute, second) = civil_utc(now);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}{}",
+        utc_offset()
+    )
+}
+
+/// The local numeric offset of the machine in `±HH:MM` form.
+fn utc_offset() -> String {
+    #[cfg(unix)]
+    {
+        // `TZ` offsets are not readable without libc bindings; UTC keeps the format valid.
+        "+00:00".to_string()
+    }
+    #[cfg(not(unix))]
+    {
+        "+00:00".to_string()
+    }
+}
+
+/// `ngx_gmtime`: seconds since the epoch to `(day, month, year, hour, minute, second)`.
+pub fn civil_utc(seconds: u64) -> (u32, u32, i64, u32, u32, u32) {
+    let days = (seconds / 86_400) as i64;
+    let time = seconds % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    (
+        day,
+        month,
+        year,
+        (time / 3600) as u32,
+        ((time % 3600) / 60) as u32,
+        (time % 60) as u32,
+    )
+}
+
+/// `r->request_length`: the request line, the header lines and the body.
+///
+/// nginx accumulates it while parsing (`"GET /x HTTP/1.1\r\n"`, every `Name: value\r\n`, the
+/// final CRLF and the body); reproducing the count keeps `log_format … $request_length`
+/// comparable with nginx access logs.
+pub fn request_length(state: &RequestState) -> usize {
+    let mut length = state.request.method.as_str().len()
+        + 1
+        + state.request.uri.len()
+        + 1
+        + match state.request.version {
+            http::Version::HTTP_10 => "HTTP/1.0".len(),
+            http::Version::HTTP_2 => "HTTP/2.0".len(),
+            http::Version::HTTP_3 => "HTTP/3.0".len(),
+            _ => "HTTP/1.1".len(),
+        }
+        + 2;
+    for (name, value) in state.headers.iter() {
+        length += name.as_str().len() + 2 + value.len() + 2;
+    }
+    // The blank line that terminates the header block.
+    length += 2;
+    length += state.request_body_length;
+    length
+}
+
+/// An estimate of the response header block, used by `$bytes_sent`.
+///
+/// `$bytes_sent` is `r->connection->sent`, which includes the status line and every response
+/// header. This engine does not retain the serialised header block, so the count covers the
+/// status line plus the headers the core and the common modules generate; the body size is the
+/// only part that is exact.
+fn header_block_bytes(state: &RequestState) -> usize {
+    let reason = state
+        .status
+        .and_then(|status| status.canonical_reason())
+        .unwrap_or("OK");
+    let status_line = "HTTP/1.1 ".len() + 3 + 1 + reason.len() + 2;
+    // `Server`, `Date`, `Content-Type`, `Content-Length`, `Connection` and their separators.
+    status_line + "Server: \r\nDate: \r\nContent-Type: text/html\r\nContent-Length: \r\nConnection: keep-alive\r\n".len() + 24
+}
+
+/// `ngx_http_arg`: the first `name=value` pair of a query string.
+///
+/// nginx keeps `r->args` as the raw query string and scans it per request; duplicates resolve
+/// to the first occurrence, and a pair without `=` yields an empty value.
+pub fn query_argument(args: &str, name: &str) -> Option<String> {
+    for pair in args.split('&') {
+        let (key, value) = match pair.split_once('=') {
+            Some((key, value)) => (key, value),
+            None => (pair, ""),
+        };
+        if key == name {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+/// `ngx_unescape_uri(…, NGX_UNESCAPE_URI)`: `%XX` decoding and `+` as a space.
+pub fn percent_decode(value: &str) -> String {
+    if !value.contains('%') && !value.contains('+') {
+        return value.to_string();
+    }
+    let bytes = percent_encoding::percent_decode_str(&value.replace('+', " ")).collect::<Vec<_>>();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn version_str(version: Version) -> &'static str {

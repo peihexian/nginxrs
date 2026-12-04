@@ -35,13 +35,24 @@
 | realip | `set_real_ip_from addr\|cidr\|hostname\|unix:`、`real_ip_header X-Real-IP\|X-Forwarded-For\|proxy_protocol\|name`（同一块内后写生效，与 `ngx_conf_merge_ptr_value` 一致）、`real_ip_recursive on\|off` | http、server、location（可继承） |
 | access | `allow`、`deny`（`all`、CIDR、单 IP、`unix:`），按顺序首个匹配生效 | http、server、location |
 | auth_basic | `auth_basic realm\|off`（支持变量）、`auth_basic_user_file path`（支持变量，相对路径按配置目录解析） | http、server、location |
-| limit_req | `limit_req_zone <key> zone=NAME:SIZE rate=Nr/s\|Nr/m`、`limit_req zone=NAME [burst=N] [delay=N\|nodelay]`、`limit_req_status code`、`limit_req_dry_run on\|off` | zone 在 http；其余 http/server/location |
-| limit_conn | `limit_conn_zone <key> zone=NAME:SIZE`、`limit_conn zone_name number`、`limit_conn_status code`、`limit_conn_dry_run on\|off` | zone 在 http；其余 http/server/location |
+| limit_req | `limit_req_zone <key> zone=NAME:SIZE rate=Nr/s\|Nr/m`、`limit_req zone=NAME [burst=N] [delay=N\|nodelay]`、`limit_req_status code`、`limit_req_dry_run on\|off`、`limit_req_log_level info\|notice\|warn\|error`（默认 `error`） | zone 在 http；其余 http/server/location |
+| limit_conn | `limit_conn_zone <key> zone=NAME:SIZE`、`limit_conn zone_name number`、`limit_conn_status code`、`limit_conn_dry_run on\|off`、`limit_conn_log_level info\|notice\|warn\|error`（默认 `error`） | zone 在 http；其余 http/server/location |
 | stub_status | `stub_status`（Nginx 三行格式） | server、location |
 | metrics（扩展） | `prometheus_metrics`（Prometheus 文本格式） | server、location |
 | ssl | `ssl_certificate [name:path ...]`、`ssl_certificate_key [name:path ...]`、`ssl_password_file`、`ssl_dhparam`、`ssl_protocols`、`ssl_ciphers`、`ssl_buffer_size`、`ssl_verify_client off\|on\|optional\|optional_no_ca`、`ssl_verify_depth`、`ssl_client_certificate`、`ssl_trusted_certificate`、`ssl_prefer_server_ciphers`、`ssl_session_cache off\|none\|builtin\|shared:NAME:SIZE`、`ssl_session_tickets on\|off`、`ssl_session_ticket_key`、`ssl_session_timeout`、`ssl_crl`、`ssl_early_data on\|off`、`ssl_ecdh_curve`、`ssl_reject_handshake on\|off`；OCSP：`ssl_stapling`、`ssl_ocsp on\|leaf`、`ssl_ocsp_cache`、`ssl_stapling_file`、`ssl_stapling_responder`、`ssl_ocsp_responder`、`ssl_stapling_verify` | server（`ssl_verify_depth` 也接受 http） |
 | rewrite | `rewrite regex replacement [last\|break\|redirect\|permanent]`（无 flag 且目标是 `http(s)://`/`$scheme` 时按 302 处理）、`return status [text\|url]`、`if (condition) { … }`、`set $var value`、`break`、`rewrite_log`、`uninitialized_variable_warn` | http、server、location |
-| static | `root`、`alias`（前缀 location 替换前缀，正则 location 拼接整个 URI）、`index`、`try_files`、`autoindex` | http、server、location |
+| static | `root`、`alias`（前缀 location 替换前缀，正则 location 拼接整个 URI）、`index`、`try_files`、`autoindex`、`autoindex_exact_size on\|off`、`autoindex_format html\|xml\|json\|jsonp`、`autoindex_localtime on\|off` | http、server、location |
+| map | `map $source $var { … }`（`k v`、`"~re" v`、`"~*re" v`、`default v`、`hostnames`、`volatile`、`include`）、`map_hash_max_size`、`map_hash_bucket_size` | `map`/`*_hash_*` 仅 http |
+| split_clients | `split_clients $source $var { N% v; * v; }`（`ngx_murmur_hash2` 分桶） | 仅 http |
+| secure_link | `secure_link $arg_st,$arg_e`、`secure_link_md5 "$secure_link_expires$uri secret"`、`secure_link_secret secret`（旧式 `/prefix/<md5>/file`） | http、server、location |
+| browser | `modern_browser browser version\|unlisted`、`ancient_browser browser\|netscape4 ...`、`modern_browser_value v`、`ancient_browser_value v` | http、server、location |
+| degradation | `degradation sbrk=size`（`$degraded`） | http、server、location |
+| mirror | `mirror uri\|off`、`mirror_request_body on\|off` | http、server、location |
+| addition | `add_before_body uri`、`add_after_body uri`、`addition_types mime ...` | http、server、location |
+| sub_filter | `sub_filter pattern replacement`（replacement 可含变量）、`sub_filter_once on\|off`、`sub_filter_last_modified on\|off`、`sub_filter_types mime ...` | http、server、location |
+| empty_gif | `empty_gif`（43 字节透明像素） | location |
+| flv | `flv`（`?start=N` 前插 FLV 头） | location |
+| random_index | `random_index on\|off` | location |
 | proxy | 上游与 TLS：`proxy_pass`、`proxy_ssl_protocols`、`proxy_ssl_ciphers`、`proxy_ssl_server_name`、`proxy_ssl_name`、`proxy_ssl_verify`、`proxy_ssl_verify_depth`、`proxy_ssl_trusted_certificate`、`proxy_ssl_crl`、`proxy_ssl_certificate`、`proxy_ssl_certificate_key`、`proxy_ssl_session_reuse`；请求构造：`proxy_set_header`、`proxy_pass_request_headers`、`proxy_pass_request_body`、`proxy_method`、`proxy_set_body`、`proxy_http_version`；响应处理：`proxy_hide_header`、`proxy_pass_header`、`proxy_ignore_headers`、`proxy_redirect off\|default\|on\|pattern [replacement]`、`proxy_cookie_domain`、`proxy_cookie_path`、`proxy_cookie_flags`、`proxy_intercept_errors`；缓冲：`proxy_buffering`、`proxy_buffers`、`proxy_buffer_size`、`proxy_busy_buffers_size`、`proxy_max_temp_file_size`、`proxy_temp_path`、`proxy_temp_file_write_size`；超时与重试：`proxy_connect_timeout`、`proxy_read_timeout`、`proxy_send_timeout`、`proxy_next_upstream error\|timeout\|invalid_header\|http_500\|http_502\|http_503\|http_504\|http_403\|http_404\|http_429\|non_idempotent\|off`（默认 `error timeout`）、`proxy_next_upstream_tries`、`proxy_next_upstream_timeout`；缓存：`proxy_cache_path`（http）、`proxy_cache`、`proxy_cache_key`、`proxy_cache_valid`、`proxy_cache_bypass`、`proxy_no_cache`、`proxy_cache_methods`、`proxy_cache_min_uses`、`proxy_cache_use_stale`、`proxy_cache_revalidate`、`proxy_cache_background_update`、`proxy_cache_lock`；其他：`proxy_limit_rate`、`proxy_store`、`proxy_store_access` | http、server、location |
 | upstream | `server address [weight=N] [max_fails=N] [fail_timeout=T] [down]`、`least_conn`、`ip_hash`、`random`、`keepalive N`、`keepalive_requests M`、`keepalive_timeout T`、`health_check interval=...`（扩展） | upstream 块内 |
 | headers | `add_header name value [always]`、`add_header_inherit off\|on\|merge`、`expires [modified] time\|epoch\|max\|off\|@time` | http、server、location |
@@ -51,6 +62,10 @@
 | gunzip | `gunzip on\|off`、`gunzip_buffers number size` | http、server、location |
 | gzip_static | `gzip_static on\|off\|always` | http、server、location |
 | grpc | `grpc_pass grpc://host:port` \| `grpcs://host:port` \| `upstream` 名（仅 location）、`grpc_connect_timeout`、`grpc_send_timeout`、`grpc_read_timeout`、`grpc_buffer_size`、`grpc_next_upstream`、`grpc_next_upstream_tries`、`grpc_next_upstream_timeout`、`grpc_set_header`、`grpc_pass_header`、`grpc_hide_header`、`grpc_intercept_errors`、`grpc_bind`、`grpc_socket_keepalive`、`grpc_socket_rcvbuf`、`grpc_socket_sndbuf`、`grpc_ssl_protocols`、`grpc_ssl_ciphers`、`grpc_ssl_server_name`、`grpc_ssl_name`、`grpc_ssl_verify`、`grpc_ssl_verify_depth`、`grpc_ssl_trusted_certificate`、`grpc_ssl_crl`、`grpc_ssl_certificate`、`grpc_ssl_certificate_key`、`grpc_ssl_certificate_cache`、`grpc_ssl_password_file`、`grpc_ssl_session_reuse` | http、server、location |
+| index | `index file ...`（`/` 结尾的绝对项触发内部跳转；缺省 `index.html`） | http、server、location |
+| referer | `valid_referers none\|blocked\|server_names\|host\|*.host\|host.*\|~regex ...`、`referer_hash_max_size`、`referer_hash_bucket_size` | server、location |
+| json | `json_set $var $source "path"`（`a.b`、`a[0]`、`a["odd key"]`）、`json_max_depth 1..256` | 仅 http（`json_set` 声明变量） |
+| charset | `charset off\|name\|$var`、`source_charset`、`override_charset on\|off`、`charset_types mime ...`、`charset_map src dst { src-hex dst-hex; }`（仅 http） | http、server、location |
 | log | `log_format name string`、`access_log path\|off [format]` | http、server、location |
 | lua | `access_by_lua_block/file`、`rewrite_by_lua_block/file`、`content_by_lua_block/file`、`header_filter_by_lua_block/file` | http、server、location |
 | body | `client_max_body_size` | http、server、location |
@@ -63,9 +78,11 @@
 | 形式 | 语义 |
 |---|---|
 | `if ($var)` | 值非空且不为 `"0"` |
-| `if ($a = value)` / `!=` | 字面比较；两侧都能解析为整数时按数值比较（`$a = 0` 对空 `$a` 成立） |
+| `if ($a = value)` / `!=` | 逐字节比较（`ngx_http_script_equal_code`），不做数值转换与大小写折叠：`$a = ""` 只匹配空/未找到的变量 |
 | `if ($a ~ re)` / `~*` / `!~` / `!~*` | 正则匹配，正则捕获写入 `$1`…`$9` |
 | `if (-f\|!-f\|-d\|!-d\|-e\|!-e\|-x\|!-x file)` | 文件测试 |
+
+引号内的空操作数（`if ($secure_link = "")`）是合法值，不会因为分词而丢失。
 
 块内支持 `rewrite`、`return`、`set`、`break` 与嵌套 `if`。其他指令（如 `proxy_pass`）在 nginx 中位于 `LIF_CONF`，这里接受但记一条告警，不会静默改变代理目标。
 
@@ -75,9 +92,11 @@
 
 ## 变量
 
-内置：`$uri`、`$document_uri`、`$request_uri`、`$args`/`$query_string`、`$is_args`、`$host`、`$http_host`、`$request_method`、`$scheme`、`$https`、`$server_name`、`$server_addr`、`$server_port`、`$hostname`、`$remote_addr`、`$remote_port`、`$binary_remote_addr`、`$request`、`$request_time`、`$msec`、`$status`、`$body_bytes_sent`、`$upstream_addr`、`$server_protocol`、`$http_<header>`。
+内置：`$uri`、`$document_uri`、`$request_uri`、`$args`/`$query_string`、`$is_args`、`$arg_<name>`、`$host`、`$http_host`、`$request_method`、`$scheme`、`$https`、`$server_name`、`$server_addr`、`$server_port`、`$hostname`、`$remote_addr`、`$remote_port`、`$binary_remote_addr`、`$realip_remote_addr`、`$realip_remote_port`、`$request`、`$request_time`、`$request_length`、`$msec`、`$time_iso8601`、`$status`、`$body_bytes_sent`、`$bytes_sent`、`$connection`、`$connection_requests`、`$nginx_version`、`$upstream_addr`、`$upstream_cache_status`、`$server_protocol`、`$http_<header>`。
 
-`set $x value` 写入的变量优先于内置与模块变量（`ngx_http_get_indexed_variable` 的索引槽语义）。
+`$arg_<name>` 与其余变量一样从 `r->args` 读取；模板解析会把 nginx 自带的多词变量名（`$http_user_agent`、`$secure_link_expires`、`$modern_browser` …）当作整体名称，不会截断成 `$http` + 字面量。
+
+`set $x value` 写入的变量优先于内置与模块变量（`ngx_http_get_indexed_variable` 的索引槽语义）；模块注册的 provider 优先于核心内置取值，与 `ngx_http_get_indexed_variable` 先查模块表再查 `ngx_http_core_variables` 的顺序一致。
 
 ## 与 nginx 的已知差异
 
@@ -86,6 +105,10 @@
 - 多段 `Range` 请求不生成 `multipart/byteranges`，按 nginx 允许的方式退化为忽略 `Range`（单段 `Range` 正常返回 `206`）。
 - `gzip`/`gunzip` 在完整 body 上一次性压缩/解压（nginx 是流式 zlib 过滤器）；判定条件、响应头变化、`$gzip_ratio`、`Vary`、`ETag` 弱化与 nginx 一致。`gzip_window`/`gzip_hash`/`postpone_gzipping`/`gzip_no_buffer` 按 nginx 规则校验并记录，实际压缩使用 flate2。
 - `gzip_static` 作为内容处理器在静态文件之前尝试 `.gz` 兄弟文件；`on` 只对接受 gzip 的客户端生效并设置 `Vary`，`always` 无条件返回。
+- `index` 由内容处理器在静态文件之前执行：命中后改写 URI 并重跑 location 查找（`ngx_http_internal_redirect`），因此 SSI、`error_page`、内部 location 都继续生效；`autoindex`/`403`/`404` 的回退与 nginx 一致。
+- `valid_referers` 只提供 `$invalid_referer` 变量（无阶段处理器），需配合 `if` 使用；`none`/`blocked` 在没有其它可接受 referer 时报配置错误。
+- `json_set` 每个变量在编译期注册；同一解析源在同一次请求中只解析一次。文档非法时该源的所有变量为空；`json_max_depth` 之外视为非法。
+- `charset` 仅在已声明 charset 缺失且类型在 `charset_types` 内时生效；`source_charset` 与 `charset` 不同才改写正文，且必须有对应 `charset_map`（否则记日志并原样返回）。转 UTF-8 时按 `src2dst` 扩展字节，逆转换（UTF-8 → 单字节）未映射字符写成 `&#NNNNN;`，非法序列写成 `?`。
 - `grpc_pass` 用 `h2` crate 说 HTTP/2（明文 prior-knowledge 或 `grpcs` TLS）。`grpc_ssl_certificate_cache` 只校验参数（证书在配置期一次性加载），`grpc_ssl_conf_command` 不支持（rustls 无对应接口）。trailers 在响应头中合并返回（`grpc-status`/`grpc-message`），因为下游是 HTTP/1.1。
 
 ### `geo` / `geoip` 变量
@@ -99,3 +122,15 @@
 ## 明确拒绝
 
 未列出的指令会报错，不会被当作配置成功。目前仍不支持的包括 `updating` 重试条件、`ssl_certificate_cache`、`ssl_conf_command`、`ssl_ech_file`、`log_format ... escape=`、`ssl_certificate_compression`。
+
+### 新补齐模块的已知差异
+
+- `map` 的哈希分桶在 Rust 侧用精确表实现，`map_hash_max_size`/`map_hash_bucket_size` 只校验；优先级与 `ngx_hash_find_combined` 一致（head wildcard → tail wildcard → 精确键 → 正则 → default）。
+- `split_clients` 用 `ngx_murmur_hash2` 原样移植（`core/murmur.rs`），百分比阈值按 `ngx_conf_split_clients_block` 的 `percent * 0xffffffff / 10000` 累加。
+- `secure_link` 的 `$secure_link_expires` 从 `secure_link` 表达式惰性拆出（与 C 模块一致，无需额外配置）；MD5 用 `md-md5` crate，比较为常量时间。
+- `browser` 复刻了 C 模块的 Opera 优先、不可达 Opera 注入与 `X.X.X` 版本打包；`$msie` 要求 `MSIE ` 后紧跟“数字 + `.`”。
+- `mirror` 用独立连接重放请求（Rust 核心没有子请求管线），结果从不影响客户端响应；`mirror_request_body on` 时先读完请求体。
+- `sub_filter`/`add_before_body`/`add_after_body` 在完整 body 上执行（nginx 是流式过滤器），header 决策与 nginx 相同：`sub_filter` 默认丢弃 `Last-Modified`/`ETag`，`addition` 清除 `Content-Length`/`Accept-Ranges` 并弱化 `ETag`。`add_before_body`/`add_after_body` 的辅助 URI 按本 location 的 `root`/`alias` 映射读取文件后包裹正文（nginx 用子请求；辅助 URI 若同时配置 `return` 等非文件处理器则不会注入内容）。
+- `autoindex` 的 `html`/`xml`/`json`/`jsonp` 输出与 nginx 模板一致；`autoindex_localtime on` 依赖本机时区，离线渲染按 UTC 输出。
+- `flv` 只处理 `?start=`，其余请求继续走静态/`try_files`；`random_index` 在内容阶段把目录请求内部重定向到随机条目（`ngx_http_internal_redirect`）。
+- `degradation sbrk=` 以进程 RSS（Linux `/proc/self/statm`）判定，每秒采样一次；其它平台保持 `$degraded = 0`。

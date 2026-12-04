@@ -34,6 +34,7 @@ impl ProxyHttp for HttpCoreApp {
             selected: None,
             proxying: None,
             grpc: false,
+            internal_redirect: None,
             backend: None,
             client: crate::core::http::ClientState::default(),
             connections: None,

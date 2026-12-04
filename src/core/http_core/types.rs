@@ -87,6 +87,8 @@ pub struct RequestContext {
     pub proxying: Option<Selected>,
     /// The selected location uses `grpc_pass` (`ngx_http_grpc_handler`).
     pub grpc: bool,
+    /// URI requested by `ngx_http_internal_redirect` (`index /fallback`, `try_files`).
+    pub internal_redirect: Option<String>,
     /// Least-connections slot held while the request is in flight.
     pub backend: Option<SelectedBackend>,
     /// Realip state captured in the request filter (client address, original address).

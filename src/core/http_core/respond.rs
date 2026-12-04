@@ -103,6 +103,14 @@ impl HttpCoreApp {
             if let Some(conf) = compiled.conf.get::<HeadersConf>() {
                 conf.apply(&mut response, &view).ok();
             }
+            // `ngx_http_addition_filter_module` and `ngx_http_sub_filter_module` sit outside the
+            // header chain: they act on the body and adjust the headers that describe it.
+            if let Some(conf) = compiled.conf.get::<crate::modules::addition::AdditionConf>() {
+                crate::modules::addition::prepare(conf, &mut response, false);
+            }
+            if let Some(conf) = compiled.conf.get::<crate::modules::sub_filter::SubFilterConf>() {
+                crate::modules::sub_filter::adjust_headers(&mut response, conf);
+            }
             if let Some(hook) = compiled
                 .conf
                 .get::<LuaConf>()

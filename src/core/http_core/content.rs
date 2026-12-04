@@ -57,6 +57,7 @@ impl HttpCoreApp {
             selected: None,
             proxying: None,
             grpc: false,
+            internal_redirect: None,
             backend: None,
             client: crate::core::http::ClientState::default(),
             connections: None,
@@ -125,6 +126,54 @@ impl HttpCoreApp {
             )
             .await;
         };
+        // `ngx_http_random_index_handler` runs at `NGX_HTTP_CONTENT_PHASE` and redirects a
+        // directory request to a random entry before the index/static handlers see it.
+        if let Some(conf) = compiled.conf.get::<crate::modules::random_index::RandomIndexConf>() {
+            let (root, mode) = crate::modules::static_files::reference_path(&compiled.conf);
+            if let Some((root, mode)) = root.zip(mode) {
+                let answered = {
+                    let mut module_ctx = crate::modules::ctx::ModuleCtx::new(
+                        session,
+                        state,
+                        &compiled.conf,
+                        &ctx.server_name,
+                    );
+                    crate::modules::random_index::handle(&mut module_ctx, conf, &root, &mode)
+                        .await?
+                };
+                if let Some(target) = answered {
+                    return Box::pin(self.internal_redirect_phase(session, state, ctx, &target))
+                        .await;
+                }
+            }
+        }
+        // `ngx_http_empty_gif_handler`: a location-level content handler.
+        if let Some(conf) = compiled.conf.get::<crate::modules::empty_gif::EmptyGifConf>()
+            && conf.enabled
+        {
+            crate::modules::empty_gif::handle(session, conf).await?;
+            return Ok(PhaseOutcome::Answered);
+        }
+        // `ngx_http_flv_handler`: serves the file with the FLV header when `?start=` is used.
+        if let Some(conf) = compiled.conf.get::<crate::modules::flv::FlvConf>()
+            && conf.enabled
+        {
+            let (root, mode) = crate::modules::static_files::reference_path(&compiled.conf);
+            if let Some((root, mode)) = root.zip(mode) {
+                let answered = {
+                    let mut module_ctx = crate::modules::ctx::ModuleCtx::new(
+                        session,
+                        state,
+                        &compiled.conf,
+                        &ctx.server_name,
+                    );
+                    crate::modules::flv::handle(&mut module_ctx, conf, &root, &mode).await?
+                };
+                if answered {
+                    return Ok(PhaseOutcome::Answered);
+                }
+            }
+        }
         // `stub_status` and `prometheus_metrics` answer directly from the counters.
         if let Some(format) = compiled
             .conf
@@ -194,10 +243,27 @@ impl HttpCoreApp {
             ctx.proxying = Some(selected);
             return Ok(PhaseOutcome::Proxy);
         }
-        // `ngx_http_static_handler`: serving needs a `root` or an `alias`.
-        if compiled.conf.get::<StaticConf>().is_some_and(|conf| {
-            conf.root.is_some() || conf.alias.is_some()
-        }) {
+        // `ngx_http_static_handler`: serving needs a `root` or an `alias` *or* a content
+        // handler from the static family (`random_index`, `flv`, `autoindex`), which inherit
+        // the enclosing `root` in nginx (`HTTP_MAIN_CONF|SRV_CONF|LOC_CONF`). The index
+        // handler runs first, inside `static_files::handle`.
+        let static_family = compiled.conf.has::<StaticConf>()
+            // `random_index` and `flv` are content handlers, but their locations inherit the
+            // enclosing `root`, so they need the same URI mapping.
+            || compiled
+                .conf
+                .get::<crate::modules::random_index::RandomIndexConf>()
+                .is_some_and(|conf| conf.enable)
+            || compiled
+                .conf
+                .get::<crate::modules::flv::FlvConf>()
+                .is_some_and(|conf| conf.enabled);
+        if static_family
+            && compiled
+                .conf
+                .get::<StaticConf>()
+                .is_some_and(|conf| conf.root.is_some() || conf.alias.is_some())
+        {
             let mut module_ctx = crate::modules::ctx::ModuleCtx::new(
                 session,
                 state,
@@ -205,7 +271,13 @@ impl HttpCoreApp {
                 &ctx.server_name,
             )
             .with_prefix(&compiled.pattern);
-            if static_files::handle(&mut module_ctx).await? {
+            let answered = static_files::handle(&mut module_ctx).await?;
+            // `ngx_http_internal_redirect`: a handler rewrote the URI, so location
+            // lookup runs again with the request state intact.
+            if let Some(target) = module_ctx.redirect.take() {
+                return Box::pin(self.internal_redirect_phase(session, state, ctx, &target)).await;
+            }
+            if answered {
                 return Ok(PhaseOutcome::Answered);
             }
         }
@@ -218,5 +290,30 @@ impl HttpCoreApp {
             &[],
         )
         .await
+    }
+
+    /// Restart location lookup for a rewritten URI (`ngx_http_internal_redirect`).
+    async fn internal_redirect_phase(
+        &self,
+        session: &mut Session,
+        state: &mut RequestState,
+        ctx: &mut RequestContext,
+        target: &str,
+    ) -> Result<PhaseOutcome> {
+        state.request.path = target.to_string();
+        let Some(server) = ctx.selected.map(|selected| selected.server) else {
+            return self
+                .respond(state, session, ctx, StatusCode::NOT_FOUND, "404 Not Found\n", &[])
+                .await;
+        };
+        let current = self.engine.load();
+        let Some(location) = current.select_location(server, &state.request.path) else {
+            return self
+                .respond(state, session, ctx, StatusCode::NOT_FOUND, "404 Not Found\n", &[])
+                .await;
+        };
+        // `ctx.selected` is refreshed so later phases (logging, `$uri`) see the new location.
+        ctx.selected = Some(Selected { server, location });
+        Box::pin(self.content_phase(session, state, ctx, Selected { server, location })).await
     }
 }

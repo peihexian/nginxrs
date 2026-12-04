@@ -117,15 +117,18 @@ pub fn is_true(value: &[u8]) -> bool {
 
 /// Compare a variable value with a configured value (`ngx_http_script_equal_code`).
 ///
-/// A right-hand side that parses as an integer is compared numerically, so `$x = 0` matches an
-/// empty `$x` exactly as nginx does (`ngx_atoi` succeeds on both).
+/// nginx's script compares the two `ngx_str_t` values byte for byte: `lowercase` is not
+/// applied and there is no numeric coercion at run time, so `$secure_link = ""` is true only
+/// for an empty (or not-found) variable and `$secure_link = "0"` is true only for the literal
+/// `"0"`. A numeric comparison here would make every `if ($x = "")` match a variable holding
+/// `"0"`, which silently breaks the `secure_link` / `map` idiom.
 pub fn value_matches(left: &[u8], right: &[u8]) -> bool {
-    if let (Some(a), Some(b)) = (parse_integer(left), parse_integer(right)) {
-        return a == b;
-    }
     left == right
 }
 
+/// The numeric form of a value, kept as the reference for the parser tests which show that
+/// the *comparison* is byte-wise.
+#[allow(dead_code)]
 fn parse_integer(value: &[u8]) -> Option<i64> {
     let text = std::str::from_utf8(value).ok()?.trim();
     if text.is_empty() {
@@ -279,15 +282,17 @@ mod tests {
     }
 
     #[test]
-    fn truthiness_and_numeric_comparisons() {
+    fn truthiness_and_byte_comparisons() {
         assert!(!is_true(b""));
         assert!(!is_true(b"0"));
         assert!(is_true(b"on"));
-        // `$a = 0` matches an empty variable, as `ngx_atoi` succeeds on both.
-        assert!(value_matches(b"", b"0"));
-        assert!(value_matches(b"07", b"7"));
+        // `ngx_http_script_equal_code` compares bytes: no numeric coercion, no case folding.
+        assert!(value_matches(b"0", b"0"));
+        assert!(!value_matches(b"", b"0"), "a missing variable is not the number zero");
+        assert!(value_matches(b"", b""));        assert!(!value_matches(b"07", b"7"));
         assert!(!value_matches(b"abc", b"0"));
         assert!(value_matches(b"abc", b"abc"));
+        assert!(!value_matches(b"ABC", b"abc"));
     }
 
     #[test]

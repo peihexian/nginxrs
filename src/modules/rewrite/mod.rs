@@ -162,23 +162,42 @@ fn parse_flag(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
 }
 
 /// `ngx_http_rewrite_if_condition`: `(`, variable, operator, value, `)`.
+///
+/// A quoted empty string is a real operand — `if ($secure_link = "")` is how nginx tests for
+/// a variable that is not found — so the argument list is cleaned only where the quotes close
+/// an operand (`"$secure_link)`, never in the middle of the operand list.
 fn parse_condition(directive: &Directive) -> Result<Condition> {
     if directive.children.is_none() || directive.args.is_empty() {
         return Err(directive.error("invalid condition"));
     }
-    // `if ( $a = b )` splits the condition across arguments, so join and trim the parens.
+    // `if ( $a = b )` splits the condition across arguments, so join the parens onto the
+    // first operand.
     let mut words = directive.args.clone();
     let first = words.first_mut().expect("checked non-empty");
     if !first.starts_with('(') {
         return Err(directive.error(format!("invalid condition \"{first}\"")));
     }
     *first = first.trim_start_matches('(').to_string();
-    let last = words.last_mut().expect("checked non-empty");
-    if !last.ends_with(')') {
-        return Err(directive.error(format!("invalid condition \"{last}\"")));
+    // The closing paren may sit on its own argument (`if ($a = "b" )`) or directly after the
+    // operand (`if ($a = "b")`); in the latter case only the paren is removed, so an empty
+    // quoted value survives as an empty operand.
+    let mut trailing_paren = false;
+    if let Some(index) = words.iter().rposition(|word| word.ends_with(')')) {
+        let word = &words[index];
+        if word == ")" {
+            words.remove(index);
+            trailing_paren = true;
+        } else {
+            words[index] = word.trim_end_matches(')').to_string();
+        }
     }
-    *last = last.trim_end_matches(')').to_string();
-    words.retain(|word| !word.is_empty());
+    if !trailing_paren && !directive.args.join(" ").contains(")") {
+        return Err(directive.error("invalid condition"));
+    }
+    // Leading empty operands are the leftover of `if (`; a later one is a legitimate value.
+    while words.first().is_some_and(String::is_empty) {
+        words.remove(0);
+    }
     if words.is_empty() {
         return Err(directive.error("invalid condition"));
     }

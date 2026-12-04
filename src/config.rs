@@ -103,16 +103,57 @@ impl Config {
         }
         // `geo` blocks declare their variable while the block is parsed
         // (`ngx_http_geo_block` → `ngx_http_add_variable`), so they are only known now.
+        let mut dynamic: Vec<crate::modules::Provider> = Vec::new();
         if let Some(geo) = states
             .iter()
             .find(|(name, _)| *name == crate::modules::geo::MODULE_NAME)
             .and_then(|(_, state)| state.get_ref::<crate::modules::geo::GeoBlocks>())
         {
-            let providers = crate::modules::geo::providers(geo);
-            for (name, provider) in providers.iter().copied() {
+            dynamic.extend(crate::modules::geo::providers(geo));
+        }
+        // `map` and `split_clients` register one variable per block as well.
+        if let Some(maps) = states
+            .iter()
+            .find(|(name, _)| *name == crate::modules::map::MODULE_NAME)
+            .and_then(|(_, state)| state.get_ref::<crate::modules::map::MapBlocks>())
+        {
+            dynamic.extend(crate::modules::map::providers(maps));
+        }
+        if let Some(split) = states
+            .iter()
+            .find(|(name, _)| *name == crate::modules::split_clients::MODULE_NAME)
+            .and_then(|(_, state)| {
+                state.get_ref::<crate::modules::split_clients::SplitClientsBlocks>()
+            })
+        {
+            dynamic.extend(split.providers().iter().copied());
+        }
+        for (name, provider) in dynamic.iter().copied() {
+            variables.register(name, provider);
+        }
+        // Publish the per-block variables to the request-time table (`RequestState::variable`),
+        // which is how `map`, `geo`, `split_clients`, `json_set` and the `geo` blocks reach a
+        // request without the HTTP core knowing any of them.
+        let mut request_variables = dynamic.clone();
+        // `json_set` declares its variables while `http {}` is parsed
+        // (`ngx_http_json_set` → `ngx_http_add_variable`).
+        if let Some(json) = states
+            .iter()
+            .find(|(name, _)| *name == crate::modules::json::MODULE_NAME)
+            .and_then(|(_, state)| state.get_ref::<crate::modules::json::conf::JsonConfig>())
+        {
+            for (name, provider) in crate::modules::json::providers(json) {
                 variables.register(name, provider);
+                request_variables.push((name, provider));
             }
-            crate::modules::set_dynamic_providers(providers);
+        }
+        // `charset_map` tables live in the module main configuration (`mcf->tables`).
+        if let Some(charsets) = states
+            .iter()
+            .find(|(name, _)| *name == crate::modules::charset::MODULE_NAME)
+            .and_then(|(_, state)| state.get_ref::<crate::modules::charset::conf::Charsets>())
+        {
+            crate::modules::charset::filter::publish(charsets);
         }
         if let Some(geoip) = states
             .iter()
@@ -121,6 +162,7 @@ impl Config {
         {
             crate::modules::geoip::publish(geoip);
         }
+        crate::modules::set_dynamic_providers(request_variables);
 
         let mut module_states = ModuleStates::default();
         let mut warnings = Vec::new();

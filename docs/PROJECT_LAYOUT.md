@@ -46,8 +46,10 @@ tests/
 ├── filters/                     响应过滤器
 │   ├── gzip.rs                  gzip/gunzip 协商、压缩、`Vary`、HEAD
 │   ├── gzip_static.rs           `.gz` 兄弟文件（on/always/off）
-│   └── ssi.rs                   SSI 渲染、包含、errmsg/silent_errors
-│   └── ssi.rs                   SSI 渲染、包含、errmsg/silent_errors
+│   ├── ssi.rs                   SSI 渲染、包含、errmsg/silent_errors
+│   └── content_modules.rs       index、valid_referers、json_set、charset
+│   ├── ssi.rs                   SSI 渲染、包含、errmsg/silent_errors
+│   └── content_modules.rs       index、valid_referers、json_set、charset
 ├── auth/                        认证
 │   └── basic.rs                 auth_basic 挑战、正确/错误口令、user file 缺失
 ├── config/                      配置加载

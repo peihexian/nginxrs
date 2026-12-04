@@ -72,6 +72,147 @@ enum Part {
     Variable(String),
 }
 
+/// The longest reserved nginx name covering the run that starts after the `$`.
+///
+/// This is the single source of truth for how a template splits `$name`: `Template::parse`
+/// calls it while lexing, and `RequestState::variable` consults it first so a name such as
+/// `$secure_link_expires` or `$http_user_agent` resolves the same way whether it comes from a
+/// template or from a module asking for the variable directly.
+pub fn reserved_variable(name: &str) -> Option<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let length = reserved_variable_length(&chars)?;
+    if length == 0 || length > chars.len() {
+        return None;
+    }
+    Some(chars[..length].iter().collect())
+}
+
+/// The multi-character variable names nginx itself declares.
+///
+/// `ngx_http_variables.c` resolves a bare `$name` the way the template parser below does, but
+/// its own variables keep a `_` inside the name (`$http_user_agent`, `$sent_http_*`). A
+/// template must not silently turn `$secure_link_expires` into `$secure` followed by the
+/// literal `_link_expires`, so those names are matched whole when the source holds them.
+/// Names ending in `_` (`arg_`, `http_`, …) take a dynamic suffix.
+const RESERVED_VARIABLES: &[&str] = &[
+    "arg_",
+    "http_",
+    "sent_http_",
+    "upstream_",
+    "limit_req_",
+    "limit_conn_",
+    "ssl_client_",
+    "ssl_session_",
+    "cookie_",
+    "realip_remote_",
+    "secure_link_expires",
+    "upstream_cache_status",
+    "upstream_status",
+    "upstream_response_time",
+    "upstream_connect_time",
+    "upstream_header_time",
+    "upstream_bytes_received",
+    "upstream_bytes_sent",
+    "upstream_queue_time",
+    "ancient_browser_value",
+    "modern_browser_value",
+    "connections_active",
+    "connections_reading",
+    "connections_writing",
+    "connections_waiting",
+    "request_body_file",
+    "request_completion",
+    "request_filename",
+    "server_protocol",
+    "server_addr",
+    "server_name",
+    "server_port",
+    "proxy_protocol_addr",
+    "proxy_protocol_port",
+    "proxy_protocol_server_addr",
+    "proxy_protocol_server_port",
+    "proxy_protocol_tlv_",
+    "binary_remote_addr",
+    "remote_addr",
+    "remote_port",
+    "remote_user",
+    "document_uri",
+    "request_uri",
+    "request_method",
+    "request_length",
+    "request_time",
+    "request_body",
+    "query_string",
+    "is_args",
+    "http_host",
+    "variables_hash_max_size",
+    "https",
+    "hostname",
+    "msec",
+    "status",
+    "uri",
+    "args",
+    "body_bytes_sent",
+    "bytes_sent",
+    "content_length",
+    "content_type",
+    "document_root",
+    "host",
+    "realpath_root",
+    "scheme",
+    "time_iso8601",
+    "time_local",
+    "pid",
+    "connection",
+    "connection_requests",
+    "nginx_version",
+    "degraded",
+    "msie",
+    "modern_browser",
+    "ancient_browser",
+    "secure_link",
+    "invalid_referer",
+];
+
+/// The length of the reserved name covering the run that starts after the `$`.
+fn reserved_variable_length(name_start: &[char]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for candidate in RESERVED_VARIABLES {
+        let chars: Vec<char> = candidate.chars().collect();
+        if chars.len() > name_start.len() {
+            continue;
+        }
+        if !name_start[..chars.len()]
+            .iter()
+            .zip(chars.iter())
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+        {
+            continue;
+        }
+        let length = if candidate.ends_with('_') {
+            // A prefix entry covers a dynamic suffix (`$arg_name`, `$http_x_forwarded_for`).
+            let mut length = chars.len();
+            while length < name_start.len()
+                && (name_start[length].is_ascii_alphanumeric() || name_start[length] == '_')
+            {
+                length += 1;
+            }
+            length
+        } else {
+            // A complete name must not be a prefix of a longer identifier.
+            let next = name_start.get(chars.len());
+            if next.is_some_and(|next| next.is_ascii_alphanumeric() || *next == '_') {
+                continue;
+            }
+            chars.len()
+        };
+        if best.is_none_or(|best| length > best) {
+            best = Some(length);
+        }
+    }
+    best
+}
+
 impl Template {
     pub fn parse(source: &str) -> Result<Self> {
         let mut parts = Vec::new();
@@ -167,6 +308,13 @@ impl Template {
         self.eval_with(&mut |name| state.variable(name))
     }
 
+    /// Evaluate with the core's own variables only (`ngx_http_core_variables`), bypassing the
+    /// module providers. Used where a provider reads a template that must not re-enter its own
+    /// lookup (`$secure_link_expires` deriving itself from `secure_link $arg_st,$arg_e`).
+    pub fn eval_builtin(&self, state: &RequestState) -> String {
+        self.eval_with(&mut |name| state.builtin_variable(name))
+    }
+
     pub fn eval_once(&self) -> Result<String> {
         if self.is_literal() {
             Ok(self.source.clone())
@@ -195,6 +343,10 @@ fn parse_variable_name(chars: &[char], dollar: usize) -> (String, usize) {
         return (name, end + 1);
     }
     let start = index;
+    if let Some(length) = reserved_variable_length(&chars[start..]) {
+        let length = length.min(chars.len() - start);
+        return (chars[start..start + length].iter().collect(), start + length);
+    }
     while index < chars.len() && (chars[index].is_ascii_alphanumeric() || chars[index] == '_') {
         index += 1;
     }

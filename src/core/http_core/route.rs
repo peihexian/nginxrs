@@ -102,6 +102,21 @@ impl HttpCoreApp {
 
             // `NGX_HTTP_POST_READ_PHASE`: realip before anything observes `$remote_addr`.
             engine.apply_realip(compiled, &mut state);
+        // `$invalid_referer` reads its location configuration when the variable is used
+        // (`ngx_http_get_module_loc_conf(r, ngx_http_referer_module)`).
+        if let Some(conf) = compiled.conf.get::<crate::modules::referer::RefererConf>() {
+            crate::modules::referer::publish(&mut state, conf);
+        }
+            // `ngx_http_browser_variable` and `ngx_http_secure_link_variable` read the selected
+            // location's configuration when the variable is evaluated
+            // (`ngx_http_get_module_loc_conf(r, …)`), so it has to be visible before the
+            // rewrite phase runs `if` conditions that use them.
+            if let Some(conf) = compiled.conf.get::<crate::modules::browser::BrowserConf>() {
+                crate::modules::browser::publish(&mut state, conf);
+            }
+            if let Some(conf) = compiled.conf.get::<crate::modules::secure_link::SecureLinkConf>() {
+                crate::modules::secure_link::publish_conf(&mut state, conf);
+            }
             ctx.client = state.client.clone();
 
             // `NGX_HTTP_REWRITE_PHASE`.
@@ -320,6 +335,29 @@ impl HttpCoreApp {
                     &headers,
                 )
                 .await;
+            }
+            // `NGX_HTTP_PRECONTENT_PHASE`: `ngx_http_mirror_handler` duplicates the request to
+            // every `mirror` target before the client's own response is produced.
+            if let Some(conf) = compiled.conf.get::<crate::modules::mirror::MirrorConf>()
+                && conf.mirror.as_ref().is_some_and(|list| !list.is_empty())
+            {
+                let mirrors = conf.mirrors(&state.request.args);
+                let body = if conf.request_body {
+                    Self::read_mirror_body(session).await
+                } else {
+                    Vec::new()
+                };
+                for (target, args) in mirrors {
+                    self.spawn_mirror(ctx, &state, &target, &args, body.clone());
+                }
+            }
+            // `ngx_http_secure_link_variable` runs when the variable is evaluated; doing it here
+            // keeps `$secure_link` and `$secure_link_expires` consistent for the content phase
+            // and for `if ($secure_link = …)` in the rewrite phase that follows a `last`.
+            if let Some(conf) = compiled.conf.get::<crate::modules::secure_link::SecureLinkConf>()
+            {
+                let now = crate::modules::proxy_cache::now_seconds();
+                crate::modules::secure_link::publish(&mut state, conf, now);
             }
             return self
                 .content_phase(session, &mut state, ctx, selected)
