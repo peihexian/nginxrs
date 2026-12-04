@@ -134,3 +134,88 @@
 - `autoindex` 的 `html`/`xml`/`json`/`jsonp` 输出与 nginx 模板一致；`autoindex_localtime on` 依赖本机时区，离线渲染按 UTC 输出。
 - `flv` 只处理 `?start=`，其余请求继续走静态/`try_files`；`random_index` 在内容阶段把目录请求内部重定向到随机条目（`ngx_http_internal_redirect`）。
 - `degradation sbrk=` 以进程 RSS（Linux `/proc/self/statm`）判定，每秒采样一次；其它平台保持 `$degraded = 0`。
+
+## `stream {}`（`ngx_stream_*`）
+
+`stream {}` 与 `http {}` 完全独立：自己的 `server`、`listen`、`upstream` 与变量表。监听器在
+`main.rs` 里单独绑定，跑在独立的 tokio runtime 线程上（Pingora 占用主线程的事件循环），
+`nginxrs -c … -t` 会同时校验两侧配置。
+
+### 阶段顺序
+
+与 `ngx_stream.h` 的 `ngx_stream_phases` 一致：
+`POST_ACCEPT → PREACCESS → ACCESS → SSL → PREREAD → CONTENT → LOG`。
+处理器返回值语义相同：`OK` 进入下一阶段、`DECLINED` 交给下一个处理器、`AGAIN`/`DONE` 挂起、
+其它值按状态码结束会话（200/400/403/500/502/503）。
+
+### 核心（`stream_core`）
+
+| 指令 | 说明 |
+| --- | --- |
+| `stream { … }` | 配置块 |
+| `server { … }` | 虚拟服务器，按 `listen` 与 `server_name` 选择 |
+| `listen address[:port] [ssl] [udp] [proxy_protocol\|proxy_protocol=on\|v2] [default_server] [bind] [ipv6only=on\|off] [reuseport] [backlog=N] [rcvbuf=S] [sndbuf=S] [so_keepalive=…] [deferred]` | 监听地址 |
+| `server_name name …` | 精确、通配（`*.a` / `www.*`）、正则（`~^re`）；`realip`/`ssl_preread` 会重选 |
+| `preread_buffer_size` / `preread_timeout` | 预读缓冲（默认 16k / 30s） |
+| `proxy_protocol_timeout` | PROXY 头读取超时（默认 30s） |
+| `tcp_nodelay on\|off` | 客户端连接 |
+| `error_log` / `resolver` / `resolver_timeout` | 日志与 DNS |
+| `variables_hash_max_size` / `variables_hash_bucket_size` / `server_names_hash_*` | 哈希尺寸（校验用） |
+
+### 内容处理器
+
+- `proxy_pass address | $variable | upstream`：双向字节泵；支持 `proxy_connect_timeout`、
+  `proxy_timeout`、`proxy_buffer_size`、`proxy_responses`、`proxy_next_upstream`、
+  `proxy_next_upstream_tries`/`_timeout`、`proxy_half_close`、`proxy_upload_rate`/`proxy_download_rate`、
+  `proxy_bind`、`proxy_socket_keepalive`、`proxy_ssl*`、`proxy_protocol on|v2`。
+- `return text`：把 `text` 原样写回客户端（`ngx_stream_return_module`）。
+- `pass address`：内部重定向到同一配置里的另一个 `server`（`ngx_stream_pass_module`，上限 10 次）。
+
+### 上游（`stream_upstream`）
+
+`upstream {}` + `server address [weight=] [max_conns=] [max_fails=] [fail_timeout=] [backup] [down]`，
+均衡算法 `least_conn`、`random [two]`、`hash key [consistent]`、`least_time connect|first_byte|last_byte`；
+`zone`、`resolver`、`resolver_timeout`。默认算法是平滑加权轮询
+（`ngx_stream_upstream_get_round_robin_peer`：`current_weight += effective_weight`，选中后减
+`total_weight`）。
+
+### 变量
+
+核心：`$binary_remote_addr`、`$remote_addr`、`$remote_port`、`$server_addr`、`$server_port`、
+`$server_name`、`$proxy_protocol_addr`/`_port`/`_server_addr`/`_server_port`、`$proxy_protocol_tlv_*`、
+`$bytes_sent`、`$bytes_received`、`$session_time`、`$status`、`$connection`、`$nginx_version`、
+`$hostname`、`$pid`、`$msec`、`$time_iso8601`、`$time_local`、`$protocol`。
+
+上游：`$upstream_addr`、`$upstream_bytes_sent`、`$upstream_bytes_received`、
+`$upstream_connect_time`、`$upstream_first_byte_time`、`$upstream_session_time`（多次尝试用 `, ` 连接）。
+
+模块：`$realip_remote_addr`/`$realip_remote_port`、`$limit_conn_status`、
+`$ssl_preread_protocol`/`$ssl_preread_server_name`/`$ssl_preread_alpn_protocols`。
+
+### 阶段模块
+
+| 模块 | 指令 |
+| --- | --- |
+| `stream_realip` | `set_real_ip_from addr\|CIDR\|unix:` |
+| `stream_access` | `allow` / `deny`（`all`、CIDR、`unix:`） |
+| `stream_limit_conn` | `limit_conn_zone $key zone=NAME:SIZE`、`limit_conn NAME N`、`limit_conn_log_level`、`limit_conn_dry_run` |
+| `stream_set` | `set $var value`（PREACCESS，按配置顺序求值） |
+| `stream_log` | `log_format name string`、`access_log path [format [if=]]`、`open_log_file_cache` |
+| `stream_ssl_preread` | `ssl_preread on\|off`（PREREAD，不消费 ClientHello） |
+| `stream_map` | `map $src $dst { … }`（`hostnames`/`volatile`/`default`/`~regex`）、`map_hash_max_size`、`map_hash_bucket_size` |
+| `stream_geo` | `geo [$addr] $var { … }`（CIDR、`ranges`、`default`、`volatile`、`include`） |
+| `stream_split_clients` | `split_clients "$src" $var { pct% value; * value; }` |
+
+### `stream` 的已知差异
+
+- `ssl` 监听器：`stream_ssl` 的全部指令都已解析并校验（`ssl_certificate`、`ssl_protocols`、
+  `ssl_verify_client`、`ssl_session_cache`、`ssl_alpn` 等 31 条），但 `listen … ssl` 的
+  TLS 握手尚未接线，配置会被接受而连接按明文处理——这一处是明确的未完成项。
+- `limit_conn` 的计数在进程内（`parking_lot::Mutex<BTreeMap>`）而非共享内存，
+  单进程语义与 nginx 一致；`zone` 的 `SIZE` 只做校验。
+- `map`/`geo` 的哈希分桶用精确表实现，`*_hash_max_size`/`*_hash_bucket_size` 只校验。
+- `access_log` 的 `buffer=`/`gzip=` 被接受但不生效（写入不缓冲、不压缩）；`if=` 生效。
+- `log_format` 必须写在 `stream {}` 内部（与 nginx 相同），且要先于使用它的 `access_log`。
+- UDP：`listen … udp` 与 `proxy_pass` 的数据报中继已实现；`proxy_responses` 对 UDP 生效。
+- `nginxrs -s reload` 目前只重建 HTTP 侧（引擎与上游服务）；`stream {}` 的监听器与
+  `StreamConfig` 在进程启动时构建一次，重载后仍按旧配置服务，需要重启进程。这是明确的未完成项。

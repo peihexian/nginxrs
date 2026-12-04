@@ -94,7 +94,7 @@ impl CharsetMap {
     }
 
     /// Whether the map has an entry for a byte above ASCII.
-    pub fn has_upper(self: &Self, byte: u8) -> bool {
+    pub fn has_upper(&self, byte: u8) -> bool {
         byte >= 0x80
     }
 }
@@ -147,7 +147,7 @@ fn parse_entry(map: &mut CharsetMap, node: &Directive) -> anyhow::Result<()> {
         hex_to_byte(&name[2..]).ok_or_else(|| node.error(format!("invalid value \"{name}\"")))?;
     }
     let raw = &node.args[0];
-    if raw.len() % 2 != 0 {
+    if !raw.len().is_multiple_of(2) {
         return Err(node.error(format!("invalid value \"{raw}\"")));
     }
     if map.dst_utf8 {

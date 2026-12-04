@@ -75,7 +75,10 @@ impl Registry {
             access, addition, auth_basic, body, browser, charset, degradation, empty_gif, error_page,
             filters, flv, geo, geoip, grpc, gunzip, gzip, gzip_static, headers, http_core, index,
             json, limit_conn, limit_req, log, lua, map, mirror, proxy, random_index, realip,
-            referer, rewrite, secure_link, split_clients, ssl, static_files, stub_status,
+            referer, rewrite, secure_link, split_clients, ssl, static_files, stream_core,
+            stream_access, stream_geo, stream_limit_conn, stream_log, stream_map, stream_pass,
+            stream_proxy, stream_realip, stream_return, stream_set, stream_split_clients, stream_ssl,
+            stream_ssl_preread, stream_upstream, stub_status,
             sub_filter, upstream, upstream_protocols,
         };
         Self::new(vec![
@@ -119,6 +122,22 @@ impl Registry {
             Arc::new(static_files::StaticModule),
             Arc::new(stub_status::StubStatusModule),
             Arc::new(body::BodyModule),
+            // `ngx_stream_*`: TCP/UDP servers, independent of the HTTP pipeline.
+            Arc::new(stream_core::StreamCoreModule),
+            Arc::new(stream_upstream::StreamUpstreamModule),
+            Arc::new(stream_proxy::StreamProxyModule),
+            Arc::new(stream_return::StreamReturnModule),
+            Arc::new(stream_pass::StreamPassModule),
+            Arc::new(stream_ssl::StreamSslModule),
+            Arc::new(stream_realip::StreamRealipModule),
+            Arc::new(stream_access::StreamAccessModule),
+            Arc::new(stream_limit_conn::StreamLimitConnModule),
+            Arc::new(stream_set::StreamSetModule),
+            Arc::new(stream_log::StreamLogModule),
+            Arc::new(stream_ssl_preread::StreamSslPrereadModule),
+            Arc::new(stream_map::StreamMapModule),
+            Arc::new(stream_geo::StreamGeoModule),
+            Arc::new(stream_split_clients::StreamSplitClientsModule),
         ])
     }
 
@@ -142,7 +161,6 @@ impl Registry {
         context: Context,
     ) -> Option<(Arc<dyn Module>, &DirectiveSpec)> {
         let (module_index, spec_index) = *self.lookup.get(name)?;
-        let spec = self.tables[module_index].get(spec_index)?;
         let allowed = self
             .contexts
             .get(name)
@@ -150,6 +168,17 @@ impl Registry {
         if !allowed {
             return None;
         }
+        // A name may be owned by several modules for disjoint contexts: `server` is both an
+        // HTTP and a stream block, and `return` exists in both. The first owner that declares
+        // *this* context wins, mirroring nginx's per-context command pass.
+        for (index, table) in self.tables.iter().enumerate() {
+            for spec in table {
+                if spec.name == name && spec.contexts.contains(&context) {
+                    return Some((self.modules[index].clone(), spec));
+                }
+            }
+        }
+        let spec = self.tables[module_index].get(spec_index)?;
         Some((self.modules[module_index].clone(), spec))
     }
 
@@ -219,6 +248,17 @@ impl<'a> DirectiveView<'a> {
     ///
     /// Process-level directives registered by the HTTP core module
     /// (`worker_processes`, `user`, `pid`, ...) live in the dedicated `main` slot.
+    /// The `stream {}` compile state, whichever stream module owns the directive. Every
+    /// `ngx_stream_*` module reads and writes `srv_conf` through this one structure.
+    pub fn stream_state(&mut self) -> Result<&mut crate::modules::stream_core::StreamState> {
+        let stream = crate::modules::stream_core::MODULE_NAME;
+        let directive = self.directive;
+        self.states.get_mut::<crate::modules::stream_core::StreamState>(stream)
+            .ok_or_else(|| {
+                directive.error("stream configuration is not available in this context")
+            })
+    }
+
     pub fn state<T: 'static>(&mut self) -> Result<&mut T> {
         // Process-level directives (`worker_processes`, `user`, `pid`, the compatibility
         // list) always live in the `main` slot, whichever module declares them; `events`

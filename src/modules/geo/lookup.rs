@@ -186,7 +186,7 @@ fn insert_into(
         }
         return Err(RangeError::Overlap {
             existing: (
-                (u32::from(low & !0) | u32::from(previous.start)) | 0,
+                ((u32::from(low) | u32::from(previous.start))),
                 u32::from(previous.end),
             ),
         });

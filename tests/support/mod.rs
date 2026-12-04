@@ -19,6 +19,7 @@ pub mod client;
 pub mod grpc_backend;
 pub mod http;
 pub mod server;
+pub mod stream;
 pub mod tlsc;
 
 pub use backend::{EchoBackend, Backends};

@@ -81,12 +81,11 @@ pub fn apply(
         .get("content-length")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
-    if header_only {
-        if let Some(length) = declared {
+    if header_only
+        && let Some(length) = declared {
             body.bytes.reserve(0);
             let _ = length;
         }
-    }
     // `ngx_http_charset_filter_module` sits between the response and the encoding filters.
     let mut changed = crate::modules::charset::filter::apply(
         response,

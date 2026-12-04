@@ -48,6 +48,7 @@ impl LocationConf for TokensConf {}
 /// `keepalive_timeout`, `keepalive_requests`, `client_header_timeout`, `client_body_timeout`
 /// and `send_timeout` (location/server/http scope for the timeouts, `http` for requests).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default)]
 pub struct CoreTimeouts {
     pub keepalive_timeout: Option<Duration>,
     pub keepalive_requests: Option<u32>,
@@ -56,17 +57,6 @@ pub struct CoreTimeouts {
     pub send_timeout: Option<Duration>,
 }
 
-impl Default for CoreTimeouts {
-    fn default() -> Self {
-        Self {
-            keepalive_timeout: None,
-            keepalive_requests: None,
-            client_header_timeout: None,
-            client_body_timeout: None,
-            send_timeout: None,
-        }
-    }
-}
 
 impl LocationConf for CoreTimeouts {}
 

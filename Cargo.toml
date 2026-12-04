@@ -165,6 +165,10 @@ path = "tests/core/directives.rs"
 name = "production_shape"
 path = "tests/config/production_shape.rs"
 
+[[test]]
+name = "stream_core"
+path = "tests/stream/core.rs"
+
 [dev-dependencies]
 tempfile = "3.23"
 

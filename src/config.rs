@@ -13,6 +13,7 @@ use crate::core::value::resolve_path;
 use crate::core::variables::Variables;
 use crate::modules::http_core::{CompiledLocation, HttpCompiler, HttpConfig};
 use crate::modules::registry::Registry;
+use crate::modules::stream_core::compiler::StreamConfig;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ pub struct MainState {
 pub struct Config {
     pub worker_processes: Option<usize>,
     pub http: HttpConfig,
+    /// The compiled `stream {}` section (`ngx_stream_block`), when the file has one.
+    pub stream: Option<StreamConfig>,
     pub variables: Variables,
     /// Module configuration state keyed by module name; modules exposing process-wide
     /// settings (access logs, upstreams, ...) read their state from here.
@@ -174,12 +177,21 @@ impl Config {
             module_states.states.insert(name, any);
         }
         warnings.extend(compiler.warnings().iter().cloned());
+        // `ngx_stream_block`: the `stream {}` section is compiled independently of `http {}`
+        // and keeps its own servers, listeners and variables.
+        let stream = module_states
+            .get::<crate::modules::stream_core::StreamState>(
+                crate::modules::stream_core::MODULE_NAME,
+            )
+            .filter(|state| state.seen)
+            .map(crate::modules::stream_core::compiler::StreamConfig::from_state);
         let worker_processes = module_states
             .get::<MainState>("main")
             .and_then(|state| state.worker_processes);
         Ok(Self {
             worker_processes,
             http: compiler.finish(),
+            stream,
             variables,
             module_states,
             warnings,

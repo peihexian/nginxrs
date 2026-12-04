@@ -272,9 +272,20 @@ impl<'a> HttpCompiler<'a> {
         states: &mut [StateSlot],
     ) -> Result<Self> {
         let mut compiler = Self::new(registry, base_dir);
+        let mut seen_http = false;
         for node in nodes {
             match node.name.as_str() {
-                "http" => compiler.compile_http(node, states)?,
+                "http" => {
+                    seen_http = true;
+                    compiler.compile_http(node, states)?;
+                }
+                // `ngx_stream_block` is a sibling of `http {}` in the main context. A file
+                // may define both, or only one of them.
+                "stream" => {
+                    crate::modules::stream_core::compiler::compile(
+                        registry, base_dir, node, states,
+                    )?;
+                }
                 "events" => {
                     node.expect_block_only()?;
                     for child in node.block()? {
@@ -304,8 +315,17 @@ impl<'a> HttpCompiler<'a> {
                 }
             }
         }
-        if compiler.http.servers.is_empty() {
-            bail!("configuration has no server block");
+        if !seen_http && compiler.http.servers.is_empty() {
+            // A configuration with only `stream {}` never enters this path, because
+            // `Config::with_registry` only requires one of the two sections.
+            let has_stream = states
+                .iter()
+                .find(|(name, _)| *name == crate::modules::stream_core::MODULE_NAME)
+                .and_then(|(_, state)| state.get_ref::<crate::modules::stream_core::StreamState>())
+                .is_some_and(|state| state.seen);
+            if !has_stream {
+                bail!("configuration has no server block");
+            }
         }
         Ok(compiler)
     }
@@ -575,14 +595,13 @@ fn handler_main_directive(view: &mut crate::modules::DirectiveView<'_>) -> Resul
 fn handler_scoped_error_log(view: &mut crate::modules::DirectiveView<'_>) -> Result<()> {
     let directive = view.directive;
     directive.expect_args_range(1..=2)?;
-    if let Some(level) = directive.args.get(1) {
-        if !matches!(
+    if let Some(level) = directive.args.get(1)
+        && !matches!(
             level.as_str(),
             "debug" | "info" | "notice" | "warn" | "error" | "crit" | "alert" | "emerg" | "off"
         ) {
             return Err(directive.error("invalid log level"));
         }
-    }
     let note = format!(
         "{}:{}: error_log {} is accepted, but nginxrs routes every level through the process log (RUST_LOG)",
         directive.file.display(),

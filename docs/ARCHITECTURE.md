@@ -223,3 +223,42 @@ accept ─► Bridge::process_new
 每个模块实现前先阅读 `c/nginx/src/http/modules` 下的对应 C 源文件，核对指令表、合并规则与请求阶段；
 差异会记录在提交说明与 `docs/DIRECTIVES.md` 中。生产配置的校验方法与缺口分析见
 `docs/COMPAT_GAPS.md`。
+
+## `stream {}` 子系统
+
+`stream {}` 是独立于 `http {}` 的第二套运行时：`core/stream/` 放会话与脚本求值，
+`modules/stream_*` 放各模块，`modules/stream_core/` 放编译与运行时。
+
+| nginx 模块 | nginxrs |
+| --- | --- |
+| `ngx_stream_core_module` | `modules/stream_core/`（`compiler.rs` 编译、`conf.rs` srv_conf、`routing.rs` server_name、`runtime.rs` 监听与会话、`phases.rs` 阶段引擎、`variables.rs` 核心变量） |
+| `ngx_stream_handler.c` | `modules/stream_core/runtime.rs`（`drive`、`read_proxy_protocol`、`preread_loop`） |
+| `ngx_stream_proxy_module` | `modules/stream_proxy/`（`mod.rs` 字节泵、`conf.rs` 全部 `proxy_*`/`ssl_*` 指令） |
+| `ngx_stream_upstream_module` | `modules/stream_upstream/`（`UpstreamGroup`、`PeerHealth` 计数、平滑加权轮询） |
+| `ngx_stream_return_module` | `modules/stream_return/` |
+| `ngx_stream_pass_module` | `modules/stream_pass/`（`MAX_PASSES = 10`） |
+| `ngx_stream_realip_module` | `modules/stream_realip/` |
+| `ngx_stream_access_module` | `modules/stream_access/` |
+| `ngx_stream_limit_conn_module` | `modules/stream_limit_conn/`（进程内计数 + 会话清理） |
+| `ngx_stream_set_module` | `modules/stream_set/` |
+| `ngx_stream_log_module` | `modules/stream_log/` |
+| `ngx_stream_ssl_preread_module` | `modules/stream_ssl_preread/`（ClientHello 解析，不消费） |
+| `ngx_stream_map_module` | `modules/stream_map/` |
+| `ngx_stream_geo_module` | `modules/stream_geo/`（基数树 + `ranges` 表） |
+| `ngx_stream_split_clients_module` | `modules/stream_split_clients/` |
+| `ngx_stream_ssl_module` | `modules/stream_ssl/`（指令齐全；握手未接线） |
+| `ngx_stream_variables.c` / `ngx_stream_script.c` | `modules/stream_core/variables.rs`、`core/stream/script.rs` |
+| `ngx_proxy_protocol.c` | `core/proxy_protocol.rs`（v1/v2 读写） |
+| `ngx_crc32.c` | `core/crc32.rs` |
+
+运行时结构：`StreamConfig::from_state` 把编译期的 `StreamState` 固化成
+`servers`/`listeners`/`upstreams`/`variables`/`engine`，`main.rs` 在独立线程上起 tokio
+runtime，绑定 TCP/UDP 监听并 `serve_tcp`/`serve_udp`。每条连接走
+`run_accepted → run_session → drive`，`drive` 按阶段顺序执行处理器，`log_session` 在
+会话结束后跑 LOG 阶段。会话级变量槽与 nginx 一样是"未求值"状态（`Value::unset()`），
+第一次读取才调用 provider，`set`/`map` 写入的槽位因此不会互相覆盖。
+
+一个容易踩的细节：注册表按指令名解析，而 `server`、`return` 同时属于 HTTP 与 stream。
+`Registry::resolve` 会优先返回"声明了当前上下文"的那个模块，等价于 nginx 按上下文过滤
+`ngx_command_t`；stream 侧所有处理器都通过 `DirectiveView::stream_state()` 拿到
+`ngx_stream_core_module` 的编译状态，而不是各自模块的槽位。

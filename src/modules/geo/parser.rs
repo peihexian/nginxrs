@@ -247,7 +247,7 @@ impl Builder {
                 format!(
                     "duplicate network \"{}\", value: \"{}\", old value: \"{}\"",
                     describe(net),
-                    &node.args[0],
+                    node.args[0],
                     self.existing(net).unwrap_or_default()
                 ),
             );
@@ -318,7 +318,7 @@ impl Builder {
             Ok(()) => Ok(()),
             Err(RangeError::Overlap { existing }) => Err(node.error(format!(
                 "range \"{}\" overlaps \"{}\"",
-                &node.name,
+                node.name,
                 describe_v4_range(existing)
             ))),
         }
@@ -327,7 +327,7 @@ impl Builder {
     /// `ngx_http_geo_block`'s tail: turn the parsed state into a [`GeoBlock`].
     pub fn finish(self, name: String, source: Option<String>) -> GeoBlock {
         let lookup = if self.ranges {
-            Lookup::Ranges(self.table.unwrap_or_else(RangeTable::new))
+            Lookup::Ranges(self.table.unwrap_or_default())
         } else {
             Lookup::Cidr {
                 tree4: self.tree4,

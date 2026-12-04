@@ -7,6 +7,7 @@ use nginxrs::core::reload::{self, Reloader};
 use nginxrs::modules::balancer::Upstream;
 use nginxrs::modules::log::{AccessLogConfig, AccessLogWriter, LogTarget};
 use nginxrs::modules::stub_status::ServerStats;
+use nginxrs::core::stream::ListenerProtocol;
 use nginxrs::modules::{ssl, upstream};
 use pingora_core::server::Server;
 use pingora_core::server::configuration::ServerConf;
@@ -140,7 +141,12 @@ fn main() -> Result<()> {
     let (engine, services) = build_engine(&config, stats.clone())?;
     let engine = Arc::new(arc_swap::ArcSwap::from_pointee(engine));
     let listeners: Vec<String> = engine.load().listeners().map(str::to_string).collect();
-    if listeners.is_empty() {
+    let stream_listeners = config
+        .stream
+        .as_ref()
+        .map(|stream| stream.listeners.len())
+        .unwrap_or(0);
+    if listeners.is_empty() && stream_listeners == 0 {
         bail!("configuration defines no listener");
     }
 
@@ -149,10 +155,12 @@ fn main() -> Result<()> {
             "nginxrs: configuration file {} syntax is ok",
             cli.config.display()
         );
+        let stream_servers = config.stream.as_ref().map(|s| s.servers.len()).unwrap_or(0);
         println!(
-            "nginxrs: configuration test is successful ({} listener(s), {} server(s), {} location(s))",
+            "nginxrs: configuration test is successful ({} listener(s), {} stream listener(s), {} server(s), {} location(s))",
             listeners.len(),
-            config.http.servers.len(),
+            stream_listeners,
+            config.http.servers.len() + stream_servers,
             config
                 .http
                 .servers
@@ -265,7 +273,115 @@ fn main() -> Result<()> {
         "nginxrs control endpoint {control_address} (pid file {})",
         pid_file.display()
     );
+    // `stream {}` listeners: an independent set of TCP/UDP services next to the HTTP ones.
+    // Pingora owns the main thread's event loop, so the stream services run on a dedicated
+    // multi-thread runtime of their own.
+    if let Some(stream) = &config.stream {
+        let runtime = nginxrs::modules::stream_core::runtime::build_runtime(stream)?;
+        let listeners = runtime.listener_entries().to_vec();
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::Builder::new()
+            .name("nginxrs-stream".to_string())
+            .spawn(move || {
+                let io = match tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .thread_name("nginxrs-stream-io")
+                    .build()
+                {
+                    Ok(io) => io,
+                    Err(error) => {
+                        log::error!("cannot start the stream runtime: {error}");
+                        return;
+                    }
+                };
+                io.block_on(async move {
+                    let mut stops = Vec::new();
+                    for listener in &listeners {
+                        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+                        let task_runtime = std::sync::Arc::clone(&runtime);
+                        let task_listener = std::sync::Arc::clone(listener);
+                        match listener.protocol {
+                            ListenerProtocol::Udp => match bind_udp(listener.address) {
+                                Ok(bound) => match tokio::net::UdpSocket::from_std(bound) {
+                                    Ok(socket) => {
+                                        tokio::spawn(
+                                            nginxrs::modules::stream_core::runtime::serve_udp(
+                                                socket,
+                                                task_runtime,
+                                                task_listener,
+                                                stop_rx,
+                                            ),
+                                        );
+                                        log::info!(
+                                            "nginxrs stream listening on udp {}",
+                                            listener.listen
+                                        );
+                                        stops.push(stop);
+                                    }
+                                    Err(error) => log::error!(
+                                        "cannot start udp listener {}: {error}",
+                                        listener.listen
+                                    ),
+                                },
+                                Err(error) => log::error!(
+                                    "cannot bind udp listener {}: {error}",
+                                    listener.listen
+                                ),
+                            },
+                            ListenerProtocol::Tcp => match bind_tcp(listener.address) {
+                                Ok(bound) => match tokio::net::TcpListener::from_std(bound) {
+                                    Ok(socket) => {
+                                        tokio::spawn(
+                                            nginxrs::modules::stream_core::runtime::serve_tcp(
+                                                socket,
+                                                task_runtime,
+                                                task_listener,
+                                                stop_rx,
+                                            ),
+                                        );
+                                        log::info!("nginxrs stream listening on {}", listener.listen);
+                                        stops.push(stop);
+                                    }
+                                    Err(error) => log::error!(
+                                        "cannot start listener {}: {error}",
+                                        listener.listen
+                                    ),
+                                },
+                                Err(error) => log::error!(
+                                    "cannot bind listener {}: {error}",
+                                    listener.listen
+                                ),
+                            },
+                        }
+                    }
+                    // Stop the listeners when the process starts shutting down.
+                    loop {
+                        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    for stop in stops {
+                        let _ = stop.send(());
+                    }
+                });
+            })?;
+    }
     server.run_forever();
+}
+/// Bind one stream TCP listener (`ngx_stream_init_listening`).
+fn bind_tcp(address: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind(address)?;
+    // `ngx_nonblocking()`: tokio requires the socket in non-blocking mode.
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Bind one stream UDP listener (`listen … udp`).
+fn bind_udp(address: std::net::SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    let socket = std::net::UdpSocket::bind(address)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
 /// Build a runtime engine plus its upstream background services from a compiled config.

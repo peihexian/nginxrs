@@ -25,6 +25,39 @@ pub fn parse_size(node: &Directive, value: &str) -> Result<u64> {
     scan_compound(node, value, size_multiplier, "size")
 }
 
+/// `ngx_parse_size` without a directive to blame, for values evaluated at run time
+/// (`ngx_stream_complex_value_size`).
+pub fn parse_size_str(value: &str) -> Option<u64> {
+    let fake = Directive {
+        name: "size".to_string(),
+        args: Vec::new(),
+        children: None,
+        file: std::path::PathBuf::from("<runtime>"),
+        line: 0,
+    };
+    parse_size(&fake, value).ok()
+}
+
+/// `ngx_parse_time(strict = 0)` without a directive, for `flush=` style values.
+pub fn parse_time_str(value: &str, strict: bool) -> Option<u64> {
+    let fake = Directive {
+        name: "time".to_string(),
+        args: Vec::new(),
+        children: None,
+        file: std::path::PathBuf::from("<runtime>"),
+        line: 0,
+    };
+    match parse_time(&fake, value) {
+        Ok(duration) => {
+            if strict && value.is_empty() {
+                return None;
+            }
+            Some(duration.as_millis() as u64)
+        }
+        Err(_) => None,
+    }
+}
+
 fn time_multiplier(unit: &str) -> Option<u64> {
     match unit {
         "" | "s" => Some(1000),

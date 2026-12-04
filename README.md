@@ -55,7 +55,13 @@ src/
 - **realip**（对齐 C 版）：`set_real_ip_from` 支持单 IP、CIDR、主机名（配置期解析）与 `unix:`；`real_ip_header` 支持 `X-Real-IP`、`X-Forwarded-For`、自定义头与 `proxy_protocol`；`real_ip_recursive` 按 `ngx_http_get_forwarded_addr` 逐跳信任链回溯；端口仅在头部显式携带时改写；重复 `real_ip_header` 报错。
 - **访问控制**：`allow`/`deny`，支持 `all`、CIDR、单 IP、`unix:`，按声明顺序首个匹配，IPv4-mapped IPv6 对端按 IPv4 规则匹配。
 - **限流**：`limit_req`（泄漏桶、`burst`、`delay`、`nodelay`、`dry_run`、自定义状态码）与 `limit_conn`（并发连接，请求结束才释放）；提供 `$limit_req_status`、`$limit_conn_status`。
-- **可观测性**：`stub_status`（Nginx 原格式）与 `prometheus_metrics`（`nginxrs_*` 指标）。
+- **`stream {}`（四层代理，对齐 `ngx_stream_*`）**：独立于 `http {}` 的 TCP/UDP 服务。核心
+  `listen`（`ssl`/`udp`/`proxy_protocol`/`default_server`/`reuseport`/`so_keepalive` 等）、`server_name`
+  虚拟主机、`preread_*`；内容处理器 `proxy_pass`（字节泵，含 `proxy_timeout`/`proxy_connect_timeout`/
+  `proxy_buffer_size`/`proxy_next_upstream`/`proxy_half_close`/`proxy_upload_rate`/`proxy_protocol on|v2`）、
+  `return`、`pass`；上游 `upstream` + 平滑加权轮询/`least_conn`/`random`/`hash`/`least_time`；阶段模块
+  `realip`、`allow`/`deny`、`limit_conn`、`set`、`access_log`/`log_format`、`ssl_preread`（SNI/ALPN 路由）、
+  `map`、`geo`、`split_clients`；完整核心变量与 `$upstream_*`。`nginxrs -t` 同时校验 `http` 与 `stream`。- **可观测性**：`stub_status`（Nginx 原格式）与 `prometheus_metrics`（`nginxrs_*` 指标）。
 - **配置重载**：`nginxrs -s reload` 原子替换路由表，校验失败则保留旧配置；Unix 支持 `SIGHUP`。
 - **下游 TLS**：`listen ... ssl` + 完整 `ngx_http_ssl_module`（多证书 SNI、client 证书验证、
   会话缓存/票据、密码套件、`$ssl_*` 变量）；TLS 在 HTTP 解析前完成，与 Nginx 的握手回调一致。

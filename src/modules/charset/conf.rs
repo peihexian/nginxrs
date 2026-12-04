@@ -55,7 +55,7 @@ impl CharsetConf {
         if base == "text/html" {
             return true;
         }
-        self.types.iter().any(|candidate| *candidate == base)
+        self.types.contains(&base)
     }
 }
 

@@ -170,9 +170,7 @@ impl<'a> Renderer<'a> {
                 }
                 return None;
             }
-            if command.conditional.is_none() {
-                return None;
-            }
+            command.conditional?;
         }
         // Conditional context checks (`invalid context of SSI command`).
         if let Some(required) = command.conditional {
@@ -405,11 +403,10 @@ impl<'a> Renderer<'a> {
                 if result.matched {
                     self.output_chosen = true;
                 }
-                if let Some(captures) = result.captures {
-                    if !captures.is_empty() {
+                if let Some(captures) = result.captures
+                    && !captures.is_empty() {
                         self.variables.set_captures(captures);
                     }
-                }
                 self.conditional = Some(Conditional::If);
                 let _ = directive;
                 None

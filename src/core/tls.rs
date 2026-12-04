@@ -41,6 +41,18 @@ impl DownstreamTls {
         self.inner.get_ref().0
     }
 
+    /// `getpeername()` of the socket the TLS session runs on.
+    pub fn peer_socket_addr(&self) -> Option<std::net::SocketAddr> {
+        let digest = self.inner.get_ref().0.get_socket_digest()?;
+        digest.peer_addr().and_then(|address| address.as_inet()).copied()
+    }
+
+    /// `getsockname()` of the socket the TLS session runs on.
+    pub fn local_socket_addr(&self) -> Option<std::net::SocketAddr> {
+        let digest = self.inner.get_ref().0.get_socket_digest()?;
+        digest.local_addr().and_then(|address| address.as_inet()).copied()
+    }
+
     fn session(&self) -> &rustls::ServerConnection {
         self.inner.get_ref().1
     }

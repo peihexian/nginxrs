@@ -149,7 +149,7 @@ impl GzipConf {
             self.types = parent.types.clone();
         }
         if self.proxied.off && !self.proxied.any {
-            self.proxied = parent.proxied.clone();
+            self.proxied = parent.proxied;
         }
         if self.disable.is_empty() {
             self.disable = parent.disable.clone();

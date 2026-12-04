@@ -2,6 +2,7 @@
 
 pub mod atofp;
 pub mod bytes;
+pub mod crc32;
 pub mod crypt;
 pub mod geo;
 pub mod http;
@@ -11,10 +12,12 @@ pub mod limits;
 pub mod log_level;
 pub mod maintain;
 pub mod murmur;
+pub mod proxy_protocol;
 pub mod reload;
 pub mod runner;
 pub mod source;
 pub mod state;
+pub mod stream;
 pub mod syntax;
 pub mod tls;
 pub mod value;
@@ -29,7 +32,8 @@ pub mod apps {
 }
 
 /// Where a directive may appear. Mirrors `NGX_MAIN_CONF`, `NGX_HTTP_LOC_CONF`,
-/// `NGX_HTTP_SRV_CONF` and `NGX_HTTP_MAIN_CONF` checks in Nginx modules.
+/// `NGX_HTTP_SRV_CONF`, `NGX_HTTP_MAIN_CONF`, `NGX_STREAM_MAIN_CONF`, `NGX_STREAM_SRV_CONF`
+/// and `NGX_STREAM_UPS_CONF` checks in Nginx modules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Context {
     Main,
@@ -38,6 +42,35 @@ pub enum Context {
     Server,
     Location,
     Upstream,
+    /// `stream {}` (`NGX_STREAM_MAIN_CONF`).
+    Stream,
+    /// `stream { server {} }` (`NGX_STREAM_SRV_CONF`).
+    StreamServer,
+    /// `stream { upstream {} }` (`NGX_STREAM_UPS_CONF`).
+    StreamUpstream,
+}
+
+impl Context {
+    /// Every context a statement can appear in, in Nginx's check order.
+    pub const ALL: [Context; 9] = [
+        Context::Main,
+        Context::Events,
+        Context::Http,
+        Context::Server,
+        Context::Location,
+        Context::Upstream,
+        Context::Stream,
+        Context::StreamServer,
+        Context::StreamUpstream,
+    ];
+
+    /// True for the `stream {}` family, false for the process and `http {}` family.
+    pub fn is_stream(self) -> bool {
+        matches!(
+            self,
+            Context::Stream | Context::StreamServer | Context::StreamUpstream
+        )
+    }
 }
 
 /// Module-level classification used by `-t` output.
@@ -49,6 +82,10 @@ pub enum ModuleKind {
     HttpCore,
     /// Optional HTTP module such as realip, rewrite, proxy.
     Http,
+    /// `ngx_stream_core_module`: TCP/UDP servers, `listen`, preread.
+    StreamCore,
+    /// Optional stream module such as `ngx_stream_proxy_module`.
+    Stream,
 }
 
 /// HTTP request phases exposed to modules, ordered like Nginx's `ngx_http_phases`.

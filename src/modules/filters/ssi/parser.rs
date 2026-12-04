@@ -108,9 +108,9 @@ pub fn scan(body: &[u8], value_len: usize) -> Parsed {
 fn find_directive_start(body: &[u8]) -> Option<usize> {
     let mut index = 0;
     while index + 4 <= body.len() {
-        match body[index..].iter().position(|byte| *byte == b'<') {
-            Some(offset) => index += offset,
-            None => return None,
+        {
+            let offset = body[index..].iter().position(|byte| *byte == b'<')?;
+            index += offset
         }
         if body[index..].starts_with(b"<!--") {
             if body.get(index + 4) == Some(&b'#') {

@@ -124,7 +124,7 @@ pub async fn try_serve(
                 .get::<crate::modules::gzip::conf::GzipConf>()
                 .cloned()
                 .unwrap_or_default();
-            crate::modules::gzip::negotiate::gzip_ok(&conf, &ctx.state)
+            crate::modules::gzip::negotiate::gzip_ok(&conf, ctx.state)
         }
     };
     // `ngx_http_map_uri_to_path` + ".gz"; the map already checked the URI is safe to join.
@@ -151,7 +151,7 @@ pub async fn try_serve(
         head,
         &ctx.state.clone_for_headers(),
         location,
-        &ctx.state,
+        ctx.state,
     )
     .await?;
     Ok(true)
